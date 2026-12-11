@@ -1,0 +1,91 @@
+name: Build Ubuntu amd64 DEB
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  HUSKY: '0'
+  RUSTUP_TOOLCHAIN: '1.91.0'
+  BLUELAYER_BUILD_TARGET: x86_64-unknown-linux-gnu
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_LTO: 'false'
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+jobs:
+  build:
+    name: Build with Jammy glibc and check all ELF binaries
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Jammy ABI
+        run: |
+          . /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:22.04
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.35'
+          test "$(dpkg --print-architecture)" = amd64
+      - name: Install Jammy build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev libdbus-1-dev libudev-dev patchelf dpkg-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+      - name: Set up toolchain and run application tests
+        run: |
+          rustup toolchain install 1.91.0 --profile minimal
+          rustc -Vv
+          corepack enable
+          pnpm install --frozen-lockfile
+          node --test scripts/tests/*.test.mjs
+      - name: Build Linux x86-64 service and desktop application
+        run: |
+          mkdir -p node_modules/.verge
+          node -e 'require("fs").writeFileSync("node_modules/.verge/.version_cache.json",JSON.stringify({META_VERSION:{version:"v1.19.34",timestamp:Date.now()}}))'
+          pnpm run prebuild "$BLUELAYER_BUILD_TARGET"
+          bash packaging/check-target.sh "$BLUELAYER_BUILD_TARGET"
+          pnpm tauri build --ci --target "$BLUELAYER_BUILD_TARGET" --bundles deb -- --locked
+      - name: Package with dependency versions from actual ELF files
+        run: |
+          debs=(target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb)
+          test "${#debs[@]}" = 1
+          bash packaging/ubuntu/package.sh "${debs[0]}" "$PWD/verified"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bluelayer-ubuntu-amd64
+          path: verified/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+  install:
+    name: Install exact artifact and launch desktop on Ubuntu 22.04
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Bluelayer-ubuntu-amd64
+          path: verified
+      - name: Install from local DEB in a clean Ubuntu 22.04 container
+        run: |
+          cd verified
+          sha256sum -c SHA256.txt
+          export EXPECTED_DEB_VERSION=$(dpkg-deb -f ./*.deb Version)
+          docker run --rm -e EXPECTED_DEB_VERSION -e DEBIAN_FRONTEND=noninteractive -v "$PWD:/packages:ro" -v "$GITHUB_WORKSPACE/packaging/ubuntu:/checks:ro" ubuntu:22.04 bash -euc '
+            apt-get update
+            apt-get install -y --no-install-recommends /packages/*.deb
+            apt-get check
+            bash /checks/check.sh
+          '
+      - name: Launch installed application as a desktop user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdotool dbus-x11 ./verified/*.deb
+          export EXPECTED_DEB_VERSION=$(dpkg-deb -f ./verified/*.deb Version)
+          xvfb-run -a -s '-screen 0 1024x768x24' dbus-run-session -- bash packaging/ubuntu/check.sh gui

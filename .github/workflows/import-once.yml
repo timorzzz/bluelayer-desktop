@@ -1,0 +1,54 @@
+name: Import verified desktop baseline
+on:
+  push:
+    branches: [main]
+    paths: ['.migration/beta4.patch.gz.b64']
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+      - uses: actions/checkout@v4
+        with:
+          repository: timorzzz/bubuvergedev
+          ref: 9915f840869552461280933fb58e5d9cc9e7df29
+          path: upstream
+          persist-credentials: false
+      - name: Reconstruct and verify the approved source
+        shell: bash
+        run: |
+          set -euo pipefail
+          base64 -d desktop/.migration/beta4.patch.gz.b64 | gzip -dc | git -C upstream apply --index -
+          baseline=$(git -C upstream write-tree)
+          test "$baseline" = 2268fa6b0ea646ab5d3628cfd939056d9e57d4b7
+          mkdir "$RUNNER_TEMP/original"
+          git -C upstream archive "$baseline" | tar -xf - --exclude='.git_backup' --exclude='.github/workflows' -C "$RUNNER_TEMP/original"
+          rsync -a --ignore-existing "$RUNNER_TEMP/original/" desktop/
+          cd desktop
+          git rm -r .migration
+          git add -f .
+          git rm --cached .github/workflows/import-once.yml
+          test "$(git write-tree)" = b44909cdb13173c9b9c88a6b95990c733f86dcec
+          git add .github/workflows/import-once.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Import verified Bluelayer desktop 1.0.7-beta.4 sources' -m 'Change-Record: BL-20261211-DESKTOP'
+          git push origin HEAD:main
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: desktop/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+      - name: Verify the migrated desktop sources
+        working-directory: desktop
+        env:
+          HUSKY: '0'
+        run: |
+          pnpm install --frozen-lockfile
+          node --test scripts/tests/*.test.mjs
+          pnpm run typecheck

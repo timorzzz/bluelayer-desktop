@@ -1,0 +1,4 @@
+43c7605cd9a21be6ced487d4d02d31238708ba740fb8b6dd331d9be28de5191b  Bluelayer_1.0.7-beta.4-1ubuntu22.04.1_amd64.deb
+e455c3d0722d3079ae7343dfab4e5ce8ccf102b3f457bd5ab3bb42b93b11e789  Bluelayer_1.0.7-beta.4_arm64.dmg
+0aee77991683b5395d96eef03852783adee4e42a83c330d11bb83468c2d9fcc5  Bluelayer_1.0.7-beta.4_x64-setup.exe
+43caafcfe6bd359086853fd09750fd5cce308a7796ec1ee76951fcc79dc17e01  Bluelayer_1.0.7-beta.4_x86_64.dmg

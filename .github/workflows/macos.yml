@@ -1,0 +1,76 @@
+name: Build macOS DMG
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dmg:
+    name: DMG on ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, arch: arm64, target: aarch64-apple-darwin}
+          - {runner: macos-15-intel, arch: x86_64, target: x86_64-apple-darwin}
+    env:
+      HUSKY: '0'
+      RUSTUP_TOOLCHAIN: '1.91.0'
+      BLUELAYER_BUILD_TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check native build architecture
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          xcodebuild -version
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Set up pinned toolchain and test dependencies
+        run: |
+          export RUSTUP_HOME="$RUNNER_TEMP/bluelayer-rustup"
+          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
+          corepack enable
+          rustup toolchain install 1.91.0 --profile minimal
+          rustup target add "${{ matrix.target }}" --toolchain 1.91.0
+          pnpm install --frozen-lockfile
+          python -m pip install playwright==1.62.0 PyYAML==6.0.3
+          python -m playwright install webkit
+      - name: Build signed-for-local-testing app and DMG
+        run: |
+          node --test scripts/tests/*.test.mjs
+          pnpm run prebuild "$BLUELAYER_BUILD_TARGET"
+          bash packaging/check-target.sh "$BLUELAYER_BUILD_TARGET"
+          node scripts/check-service-architecture.mjs "${{ matrix.target }}"
+          for name in bluelayer-mihomo-service bluelayer-mihomo-service-install bluelayer-mihomo-service-uninstall; do
+            codesign --force --sign - --timestamp=none "src-tauri/resources/$name"
+          done
+          pnpm tauri build --ci --target "${{ matrix.target }}" --bundles dmg --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}' -- --locked
+      - name: Mount image, copy application and test on native desktop
+        shell: bash
+        run: |
+          images=(target/"${{ matrix.target }}"/release/bundle/dmg/*.dmg)
+          test "${#images[@]}" = 1
+          test -f "${images[0]}"
+          bash packaging/macos/verify-dmg.sh "${{ matrix.arch }}" "${images[0]}" "$PWD"
+          mkdir -p verified
+          version=$(node -p 'require("./package.json").version')
+          cp "${images[0]}" "verified/Bluelayer_${version}_${{ matrix.arch }}.dmg"
+          cd verified && shasum -a 256 *.dmg > SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bluelayer-macos-${{ matrix.arch }}
+          path: verified/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
