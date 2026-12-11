@@ -1,0 +1,76 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "identifier": "uk.bluelayer.client",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Bluelayer 加速器",
+        "width": 800,
+        "height": 580,
+        "minWidth": 800,
+        "minHeight": 580,
+        "maxWidth": 800,
+        "maxHeight": 580,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": true,
+        "closable": true,
+        "fullscreen": false,
+        "center": true,
+        "visible": true
+      }
+    ]
+  },
+  "bundle": {
+    "targets": [
+      "deb",
+      "rpm"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "openssl",
+          "libayatana-appindicator3-1"
+        ],
+        "desktopTemplate": "./packages/linux/clash-verge.desktop",
+        "provides": [
+          "bluelayer"
+        ],
+        "conflicts": [
+          "bluelayer"
+        ],
+        "replaces": [
+          "bluelayer"
+        ],
+        "postInstallScript": "./packages/linux/post-install.sh",
+        "preRemoveScript": "./packages/linux/pre-remove.sh"
+      },
+      "rpm": {
+        "depends": [
+          "openssl",
+          "libayatana-appindicator-gtk3"
+        ],
+        "desktopTemplate": "./packages/linux/clash-verge.desktop",
+        "provides": [
+          "bluelayer"
+        ],
+        "conflicts": [
+          "bluelayer"
+        ],
+        "obsoletes": [
+          "bluelayer"
+        ],
+        "postInstallScript": "./packages/linux/post-install.sh",
+        "preRemoveScript": "./packages/linux/pre-remove.sh"
+      }
+    },
+    "externalBin": [
+      "./sidecar/bluelayer-mihomo-service",
+      "./sidecar/bluelayer-mihomo-service-install",
+      "./sidecar/bluelayer-mihomo-service-uninstall",
+      "./sidecar/bluelayer-mihomo",
+      "./sidecar/bluelayer-mihomo-alpha"
+    ]
+  }
+}

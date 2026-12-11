@@ -1,0 +1,279 @@
+use crate::{
+    config::Config,
+    core::{CoreManager, handle, tray},
+    feat::clean_async,
+    process::AsyncHandler,
+    utils,
+};
+use clash_verge_logging::{Type, logging};
+use serde_yaml_ng::{Mapping, Value};
+use smartstring::alias::String;
+
+/// Restart the Clash core
+pub async fn restart_clash_core() {
+    match CoreManager::global().restart_core().await {
+        Ok(_) => {
+            handle::Handle::refresh_clash();
+            handle::Handle::notice_message("set_config::ok", "ok");
+        }
+        Err(err) => {
+            handle::Handle::notice_message("set_config::error", format!("{err}"));
+            logging!(error, Type::Core, "{err}");
+        }
+    }
+}
+
+/// Restart the application
+pub async fn restart_app() {
+    logging!(debug, Type::System, "启动重启应用流程");
+    // 设置退出标志
+    handle::Handle::global().set_is_exiting();
+
+    utils::server::shutdown_embedded_server();
+    Config::apply_all_and_save_file().await;
+
+    logging!(info, Type::System, "开始异步清理资源");
+    let cleanup_result = clean_async().await;
+
+    logging!(
+        info,
+        Type::System,
+        "资源清理完成，退出代码: {}",
+        if cleanup_result { 0 } else { 1 }
+    );
+
+    let app_handle = handle::Handle::app_handle();
+    app_handle.restart();
+}
+
+fn after_change_clash_mode() {
+    AsyncHandler::spawn(move || async {
+        let mihomo = handle::Handle::mihomo().await;
+        match mihomo.get_connections().await {
+            Ok(connections) => {
+                if let Some(connections_array) = connections.connections {
+                    for connection in connections_array {
+                        let _ = mihomo.close_connection(&connection.id).await;
+                    }
+                    drop(mihomo);
+                }
+            }
+            Err(err) => {
+                logging!(error, Type::Core, "Failed to get connections: {err}");
+            }
+        }
+    });
+}
+
+/// All UI, tray and hotkey entry points use the same verified mode transaction.
+pub async fn change_clash_mode(mode: String) -> anyhow::Result<()> {
+    change_clash_mode_with_proxy(mode, None).await.map(|_| ())
+}
+
+async fn save_global_choice(target: &str) -> anyhow::Result<()> {
+    Config::profiles()
+        .await
+        .with_data_modify(|mut profiles| async move {
+            if let Some(current) = profiles.current.as_deref()
+                && let Some(item) = profiles
+                    .items
+                    .as_mut()
+                    .and_then(|items| items.iter_mut().find(|item| item.uid.as_deref() == Some(current)))
+            {
+                let selected = item.selected.get_or_insert_with(Vec::new);
+                if let Some(entry) = selected
+                    .iter_mut()
+                    .find(|entry| entry.name.as_deref() == Some("GLOBAL"))
+                {
+                    entry.now = Some(target.into());
+                } else {
+                    selected.push(crate::config::PrfSelected {
+                        name: Some("GLOBAL".into()),
+                        now: Some(target.into()),
+                    });
+                }
+                profiles.save_file().await?;
+            }
+            Ok((profiles, ()))
+        })
+        .await
+}
+
+pub async fn change_clash_mode_with_proxy(
+    mode: String,
+    preferred_proxy: Option<String>,
+) -> anyhow::Result<serde_json::Value> {
+    use super::clash_mode::{NativeModeApi, apply_mode};
+    static MODE_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = MODE_CHANGE.lock().await;
+    if !matches!(mode.as_str(), "rule" | "global" | "direct") {
+        anyhow::bail!("不支持的代理模式");
+    }
+    let preferences = {
+        let runtime = Config::runtime().await.latest_arc();
+        let mut names = Vec::<std::string::String>::new();
+        if let Some(config) = &runtime.config {
+            if let Some(rules) = config.get("rules").and_then(Value::as_sequence) {
+                for rule in rules.iter().rev().filter_map(Value::as_str) {
+                    if let Some((kind, policy)) = rule.split_once(',')
+                        && matches!(kind, "MATCH" | "FINAL")
+                    {
+                        names.push(policy.trim().to_owned());
+                        break;
+                    }
+                }
+            }
+            if let Some(groups) = config.get("proxy-groups").and_then(Value::as_sequence) {
+                names.extend(
+                    groups
+                        .iter()
+                        .filter_map(|group| group.get("name").and_then(Value::as_str))
+                        .map(str::to_owned),
+                );
+            }
+        }
+        names
+    };
+    let result = async {
+        let socket = crate::config::IClashTemp::guard_external_controller_ipc();
+        let client = handle::Handle::mihomo().await;
+        let api = NativeModeApi {
+            client: &client,
+            socket: socket.as_str(),
+        };
+        let applied = apply_mode(&api, mode.as_str(), preferred_proxy.as_deref(), &preferences).await?;
+        let mut mapping = Mapping::new();
+        mapping.insert(Value::from("mode"), Value::from(mode.as_str()));
+        let clash = Config::clash().await;
+        clash.edit_draft(|draft| draft.patch_config(&mapping));
+        if let Err(error) = clash.latest_arc().save_config().await {
+            clash.discard();
+            if applied.rollback(&api).await.is_err() {
+                anyhow::bail!("模式保存失败且内核还原失败，请刷新状态后重试");
+            }
+            return Err(error.context("模式保存失败，已还原原有模式"));
+        }
+        clash.apply();
+        drop(client);
+        Config::runtime().await.edit_draft(|runtime| {
+            if let Some(config) = &mut runtime.config {
+                config.insert("mode".into(), mode.as_str().into());
+            }
+        });
+        Config::runtime().await.apply();
+        if let Some(target) = &applied.global_target
+            && save_global_choice(target).await.is_err()
+        {
+            logging!(warn, Type::ProxyMode, "[ProxyDiag] global_choice_persist_failed=true");
+        }
+        Ok::<_, anyhow::Error>(applied.config)
+    }
+    .await;
+    match &result {
+        Ok(_) => {
+            logging!(
+                info,
+                Type::ProxyMode,
+                "[ProxyDiag] mode_applied requested={} verified=true global_proxy_required={}",
+                mode,
+                mode == "global"
+            );
+            handle::Handle::refresh_clash();
+            tray::Tray::global().update_menu_and_icon().await;
+            if Config::verge().await.data_arc().auto_close_connection.unwrap_or(false) {
+                after_change_clash_mode();
+            }
+        }
+        Err(error) => {
+            logging!(
+                warn,
+                Type::ProxyMode,
+                "[ProxyDiag] mode_failed requested={} reason={}",
+                mode,
+                error
+            );
+            handle::Handle::refresh_clash();
+        }
+    }
+    result
+}
+
+/// Test delay to a URL through proxy.
+/// HTTPS: measures TLS handshake time. HTTP: measures HEAD round-trip time.
+pub async fn test_delay(url: String) -> anyhow::Result<u32> {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+    use tokio::time::Instant;
+
+    let parsed = tauri::Url::parse(&url)?;
+    let is_https = parsed.scheme() == "https";
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Invalid URL: no host"))?
+        .to_string();
+    let port = parsed.port().unwrap_or(if is_https { 443 } else { 80 });
+
+    let verge = Config::verge().await.latest_arc();
+    let proxy_enabled = verge.enable_system_proxy.unwrap_or(false) || verge.enable_tun_mode.unwrap_or(false);
+    let proxy_port = if proxy_enabled {
+        Some(match verge.verge_mixed_port {
+            Some(p) => p,
+            None => Config::clash().await.data_arc().get_mixed_port(),
+        })
+    } else {
+        None
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let start = Instant::now();
+
+        if is_https {
+            let stream = match proxy_port {
+                Some(pp) => {
+                    let mut s = TcpStream::connect(format!("127.0.0.1:{pp}")).await?;
+                    s.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes())
+                        .await?;
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await?;
+                    if !std::str::from_utf8(&buf[..n]).unwrap_or("").contains("200") {
+                        return Err(anyhow::anyhow!("Proxy CONNECT failed"));
+                    }
+                    s
+                }
+                None => TcpStream::connect(format!("{host}:{port}")).await?,
+            };
+            let root_store = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config =
+                rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                    .with_safe_default_protocol_versions()?
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let server_name = rustls::pki_types::ServerName::try_from(host.as_str())
+                .map_err(|_| anyhow::anyhow!("Invalid DNS name: {host}"))?
+                .to_owned();
+            connector.connect(server_name, stream).await?;
+        } else {
+            let (mut stream, req) = match proxy_port {
+                Some(pp) => (
+                    TcpStream::connect(format!("127.0.0.1:{pp}")).await?,
+                    format!("HEAD {url} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+                ),
+                None => (
+                    TcpStream::connect(format!("{host}:{port}")).await?,
+                    format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+                ),
+            };
+            stream.write_all(req.as_bytes()).await?;
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await?;
+        }
+
+        // frontend treats 0 as timeout
+        Ok((start.elapsed().as_millis() as u32).max(1))
+    })
+    .await
+    .unwrap_or(Ok(10000u32))
+}

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>uk.bluelayer.client.service</string>
+
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>uk.bluelayer.client</string>
+    </array>
+
+    <key>MachServices</key>
+    <dict>
+        <key>uk.bluelayer.client.service</key>
+        <true/>
+    </dict>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/PrivilegedHelperTools/uk.bluelayer.client.service.bundle/Contents/MacOS/bluelayer-mihomo-service</string>
+    </array>
+
+    <key>GroupName</key>
+    <string>{group_name}</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/Bluelayer/service-startup.log</string>
+</dict>
+</plist>
