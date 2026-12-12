@@ -1,0 +1,75 @@
+name: Import verified Android sources
+on:
+  push:
+    branches: [android]
+    paths: ['.github/workflows/import-android-sources.yml']
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Restore the verified sources from private Git objects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/android-import"
+          mkdir -p "$input"
+          fetch_blob() {
+            gh api "repos/$GITHUB_REPOSITORY/git/blobs/$1" --jq '.content' | base64 --decode
+          }
+          while read -r sha; do
+            fetch_blob "$sha" >> "$input/baseline.zip"
+          done <<'BLOBS'
+          248dc7e8268135edd1c18a74d6ab7f33cb7d7737
+          e3e16b659714cec4d26277abbc20c5acd6cf839d
+          fd270ebe7ce8691691afd9ca61411cfc65bf44ee
+          82afb4f7bf2ff55064061e34845a0feb50a83ff3
+          a4379dd3e62991695a21557cae8c110bcec5fc24
+          f357fb3dc8a630ca5eeab18de7538f925863e742
+          9587f684d0c9b5a61ab3cf1d405c7854330d7699
+          d6533db88ccbf76624d0722386d23c66d97a51ea
+          7e372938ec085e2986b909f46eb5db71bb6fd449
+          a35e20d637be8905e5844fa23dd8d23a115af4fd
+          83df07e52a45b4a1245a3faa81759609ddb2afd1
+          26c3ba4c12b91cebb1bea69ba2a5d51d1b08c74d
+          f4589b0c278f60a9dfdbddac5a1b27d65954e1a6
+          7c9cb222e7d86071cb9933bc38115a97b1059158
+          0752469a12fd5fde36980fb261e0488527bfc8da
+          7ed35dd37b4d8cc87b4687c7d7b3af5d2862f23e
+          aebe7290fba9d67e89e24e0b10f5e164f97a556e
+          ea710776a8a22852458ac387a667299028df53c8
+          04ad5752d4cf12723f29066c5c1b4ac5f5d2e038
+          b5619e2d8f8dabd90c192682ac44097698ccb96c
+          7eb0af3d25087fd5dccc213c58cd556c5794b8ab
+          2f20e8c24bdc4ab2b00e2cb6f3ada64ba82609f5
+          8712bfc4931a20b331c74f83a645ddb2c87424b2
+          20169908eda3b6d9184312d4df1a22cbaa52a707
+          11337d4d5db7242af7f14e97b9376eac3f5695a9
+          e5c5f37be591a53ebaa1923a7d86f7d638540c3d
+          f77c813719d2dae1a6da3a3e7101b188e5173ceb
+          29a5f487d85cb2dc0e30832191986989f02fa116
+          BLOBS
+          fetch_blob 392e861d4a10ba3c57f504cbbb1b5cf48216dc27 > "$input/project.tar.gz"
+          (cd "$input" && sha256sum --check <<'CHECKSUMS'
+          ea2a6c931e9e5c80b662b643e521c800c70ad24ffe534e1677060ab9ca47dd83  baseline.zip
+          3f87b6767c8e90b47425730c43497d10bafba824c3d07035ff625c696f2f3489  project.tar.gz
+          CHECKSUMS
+          )
+          tar -xzf "$input/project.tar.gz"
+          unzip -q "$input/baseline.zip" 'Bluelayer-Android/src/main/assets/core/*' 'Bluelayer-Android/src/main/jniLibs/*' -d "$input"
+          mv "$input/Bluelayer-Android/src/main/assets/core" android/src/main/assets/core
+          mv "$input/Bluelayer-Android/src/main/jniLibs" android/src/main/jniLibs
+          find android/src/main/jniLibs android/src/main/assets/core -type f -exec chmod 644 {} +
+          (cd android && sha256sum --check --quiet upstream/SHA256SUMS)
+          git add -f -- android
+          actual=$(git ls-tree "$(git write-tree)" android | awk '{print $3}')
+          test "$actual" = 572017a42bd86526401c3c9d30a943be44e41c8b
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Import the verified phone 0.2.6 and TV 0.2.4 source trees' -m 'Change-Record: BL-20261213-ANDROID'
+          git push origin HEAD:refs/heads/android
