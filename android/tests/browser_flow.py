@@ -73,13 +73,12 @@ def run(chrome):
         def get(sel): return page.locator(sel)
         def click(sel): get(sel).click()
         def refresh(which='refresh'):
-            before=state['reads']
-            page.evaluate('accountApp.'+which+'()')
-            for i in range(80):
-                page.wait_for_timeout(25)
-                if state['reads']>before: break
-            assert state['reads']>before
-            page.wait_for_timeout(100)
+            # Opening the wallet can already have started a userinfo request.
+            # Let it finish so the explicit refresh has its own observable reply.
+            page.wait_for_load_state('networkidle')
+            with page.expect_event('requestfinished', predicate=lambda req: urlparse(req.url).path == '/v1/userinfo'):
+                page.evaluate('accountApp.' + which + '()')
+            page.evaluate('() => new Promise(resolve => requestAnimationFrame(resolve))')
         def title(text): expect(get('#dialogTitle')).to_have_text(text);expect(get('#overlay')).to_be_visible()
         def closed(): expect(get('#overlay')).to_be_hidden()
         expect(get('#login')).to_be_visible()
