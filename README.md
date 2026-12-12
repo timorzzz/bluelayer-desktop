@@ -1,6 +1,10 @@
-# Bluelayer 桌面客户端
+# Bluelayer 客户端
 
 Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前维护基线为 `v1.0.7-beta.4`，三个平台均已由维护者确认运行稳定。
+
+## Android 手机和电视
+
+本分支维护手机版 0.2.6（Android 10+）和 TV 版 0.2.4（Android 7+）。源码、构建命令和发布签名配置见 [Android 维护说明](android/README.md)。每次涉及 Android 源码或工作流的推送都会触发 [GitHub Actions 构建](https://github.com/timorzzz/bluelayer-desktop/actions?query=workflow%3A%22Build+Android+phone+and+TV%22+branch%3Aandroid)。
 
 ## 安装包
 

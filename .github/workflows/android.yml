@@ -1,0 +1,79 @@
+name: Build Android phone and TV
+on:
+  push:
+    branches: [android]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: android
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check bundled core, geodata, dependencies and Gradle wrapper
+        run: |
+          sha256sum --check --quiet upstream/SHA256SUMS
+          echo '498495120a03b9a6ab5d155f5de3c8f0d986a449153702fb80fc80e134484f17  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check
+      - name: Test accounts, route flags, phone and TV UI, and Netflix parsing
+        run: |
+          node tests/flow.test.js
+          node tests/regions.test.js
+          go test tools/mihomo-android/catalog.go tools/mihomo-android/catalog_test.go
+          python3 -m venv "$RUNNER_TEMP/bluelayer-ui"
+          python="$RUNNER_TEMP/bluelayer-ui/bin/python"
+          "$python" -m pip install --disable-pip-version-check playwright==1.55.0
+          chrome=$(command -v google-chrome)
+          "$python" tests/browser_flow.py --chrome "$chrome"
+          "$python" tests/portal_receipts.py --chrome "$chrome"
+          "$python" tests/layout_flow.py --chrome "$chrome"
+      - name: Assemble the two releases and both side-by-side CI builds
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'build-tools;34.0.0'
+          ./gradlew --no-daemon --stacktrace -PportalPreview -PciInstall assemblePhoneRelease assembleTvRelease assemblePhoneDebug assembleTvDebug
+      - name: Verify and package the phone APKs
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_PHONE_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_PHONE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_PHONE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_PHONE_KEY_PASSWORD }}
+        run: python3 ci/package.py phone --build-tools "$ANDROID_HOME/build-tools/35.0.0" --out dist/phone
+      - name: Verify and package the TV APKs
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_TV_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_TV_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_TV_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_TV_KEY_PASSWORD }}
+        run: python3 ci/package.py tv --build-tools "$ANDROID_HOME/build-tools/35.0.0" --out dist/tv
+      - name: Upload phone APKs and hashes
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Bluelayer-Android-Mobile
+          path: android/dist/phone/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Upload TV APKs and hashes
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Bluelayer-Android-TV
+          path: android/dist/tv/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

@@ -7,6 +7,25 @@
 | phone（-PportalPreview） | Android 10 / API 29 | com.bluelayer.accounttest.portaltest | 竖屏 |
 | tv | Android 7.0 / API 24 | com.bluelayer.tv | 横屏，支持 Leanback 启动入口、方向键、确定和返回 |
 
+## GitHub Actions 构建和签名
+
+推送 Android 源码或构建工作流到 `android` 分支后，GitHub Actions 运行 **Build Android phone and TV**。运行页的 Artifacts 分别提供 `Bluelayer-Android-Mobile` 和 `Bluelayer-Android-TV`，各自包含 APK 与 `SHA256SUMS`。
+
+| 文件后缀 | 用途 |
+| --- | --- |
+| `-ci.apk` | 可直接装机测试。手机包名为 `com.bluelayer.ci.phone`，电视为 `com.bluelayer.ci.tv`，可与已测试的客户端并装。每次新运行会生成调试签名，跨次更换 CI 包可能需要先卸载旧 CI 包。 |
+| `-universal-unsigned.apk` | 保留原包名的发布构建，供持有原私钥的维护者签名。 |
+| `-universal.apk` | 配置对应端的原签名后生成。工作流用 `apksigner` 校验原 APK 的证书指纹，匹配后才上传。 |
+
+在仓库的 **Settings → Secrets and variables → Actions** 中，手机签名使用前缀 `ANDROID_PHONE_`，电视使用 `ANDROID_TV_`。每一端分别设置 `KEYSTORE_B64`（keystore 文件的 Base64）、`STORE_PASSWORD` 和 `KEY_ALIAS`。密钥密码与仓库密码相异时再设置 `KEY_PASSWORD`。保留原 keystore 的离线备份。
+
+| 已测试的发行包 | 签名证书 SHA-256 |
+| --- | --- |
+| 手机 0.2.6 | `0527e4954ab45dca1c85fbd3355cb3c06456b2d4ce8a97529b1df3233e19b90b` |
+| TV 0.2.4 | `8e3358aa530e13332dc1cc5b80ece5099233843ef29a6f870d05b766e99c8354` |
+
+从仓库的 `android/` 目录运行 `./gradlew -PportalPreview -PciInstall assemblePhoneRelease assembleTvRelease assemblePhoneDebug assembleTvDebug` 可复现 CI 的四个构建变体。运行 `sha256sum -c upstream/SHA256SUMS` 可校验已测试的原生库、地理库及依赖。两端共用的实现位于 `src/main`，手机版网页回执、加载界面和手机入口位于 `src/phone`，TV 0.2.4 的入口和页面脚本位于 `src/tv`。
+
 ## 手机网页操作回执
 
 打开注册、充值或套餐页时，网页在品牌加载动画下绘制，主文档加载结束且有可展示的画面后撤下动画。加载较慢时可继续等待或返回。加载失败时，「重新打开」通过 GET 重新进入表单。
