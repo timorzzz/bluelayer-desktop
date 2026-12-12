@@ -1,0 +1,15 @@
+--- a/listener/sing_tun/server_android.go
++++ b/listener/sing_tun/server_android.go
+@@ -47,6 +47,12 @@
+ }
+ 
+ func (l *Listener) buildAndroidRules(tunOptions *tun.Options) error {
++	// VpnService has already applied per-app routing to this descriptor.
++	// Android application UIDs cannot open the system package database.
++	if tunOptions.FileDescriptor > 0 && !tunOptions.AutoRoute &&
++		len(tunOptions.IncludePackage) == 0 && len(tunOptions.ExcludePackage) == 0 {
++		return nil
++	}
+ 	packageManager, err := getPackageManager()
+ 	if err != nil {
+ 		return err

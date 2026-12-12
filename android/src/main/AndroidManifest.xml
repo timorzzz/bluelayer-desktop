@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED"/>
+  <application android:label="@string/app_name" android:icon="@drawable/brand_logo" android:banner="@drawable/tv_banner" android:theme="@style/LaunchTheme" android:extractNativeLibs="true" android:allowBackup="false" android:networkSecurityConfig="@xml/network_security">
+    <activity android:name="com.bluelayer.account.MainActivity" android:exported="true" android:screenOrientation="@integer/orientation" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <service android:name="com.bluelayer.account.TunnelService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="systemExempted"/>
+    <service android:name="com.bluelayer.account.VpnEndpoint" android:exported="false" android:permission="android.permission.BIND_VPN_SERVICE">
+      <intent-filter><action android:name="android.net.VpnService"/></intent-filter>
+      <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false"/>
+    </service>
+  </application>
+</manifest>

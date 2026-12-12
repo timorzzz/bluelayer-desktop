@@ -1,0 +1,36 @@
+plugins { id 'com.android.application' version '8.7.3' }
+android {
+    namespace 'com.bluelayer.account'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.bluelayer.accounttest'
+        minSdk 24
+        targetSdk 34
+        versionCode 6
+        versionName '0.2.4'
+        ndk { abiFilters 'x86','x86_64','armeabi-v7a','arm64-v8a' }
+    }
+    flavorDimensions += 'device'
+    productFlavors {
+        phone {
+            dimension 'device'
+            minSdk 29
+            versionCode 8
+            versionName '0.2.6'
+            if (project.hasProperty('portalPreview')) {
+                applicationIdSuffix '.portaltest'
+            }
+        }
+        tv { dimension 'device'; applicationId 'com.bluelayer.tv'; minSdk 24 }
+    }
+    packaging { jniLibs { useLegacyPackaging true; keepDebugSymbols += ['**/libmihomo.so','**/liblaunch.so'] } }
+}
+// CI debug installations can coexist with the verified releases. The TV runtime
+// identifies its form factor by the final ".tv" component of its package name.
+if (providers.gradleProperty('ciInstall').isPresent()) {
+    androidComponents.onVariants(androidComponents.selector().withBuildType('debug')) { variant ->
+        variant.applicationId.set(variant.flavorName == 'tv' ? 'com.bluelayer.ci.tv' : 'com.bluelayer.ci.phone')
+    }
+}
+
+dependencies { implementation files('libs/snakeyaml-1.33.jar') }

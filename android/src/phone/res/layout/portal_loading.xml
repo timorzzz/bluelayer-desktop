@@ -1,0 +1,58 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/portal_cover"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:gravity="center"
+    android:background="#F5F8FE"
+    android:clickable="true"
+    android:padding="24dp">
+
+    <FrameLayout
+        android:layout_width="68dp"
+        android:layout_height="68dp"
+        android:importantForAccessibility="noHideDescendants">
+        <ImageView
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_gravity="center"
+            android:src="@drawable/brand_logo"
+            android:contentDescription="@null" />
+        <ProgressBar
+            android:id="@+id/portal_spinner"
+            style="?android:attr/progressBarStyleLarge"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:indeterminate="true"
+            android:indeterminateTint="#3564DC" />
+    </FrameLayout>
+    <TextView
+        android:id="@+id/portal_status"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:accessibilityLiveRegion="polite"
+        android:fontFamily="sans-serif-medium"
+        android:gravity="center"
+        android:textColor="#203650"
+        android:textSize="17sp" />
+    <TextView
+        android:id="@+id/portal_load_detail"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:gravity="center"
+        android:textColor="#536984"
+        android:textSize="14sp"
+        android:visibility="gone" />
+    <Button
+        android:id="@+id/portal_retry"
+        android:layout_width="wrap_content"
+        android:layout_height="48dp"
+        android:layout_marginTop="16dp"
+        android:backgroundTint="#2857D8"
+        android:minWidth="132dp"
+        android:text="@string/portal_retry"
+        android:textColor="#FFFFFF"
+        android:visibility="gone" />
+</LinearLayout>

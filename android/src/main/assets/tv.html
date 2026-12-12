@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'"
+    />
+    <title>Bluelayer 加速器</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body class="television">
+    <section id="loading" class="launchScreen" role="status" aria-live="polite">
+      <img src="logo.png" width="72" height="72" alt="" />
+      <b>Bluelayer</b><p>正在读取账户信息</p>
+      <span class="launchRail" aria-hidden="true"><i></i></span>
+      <button id="retry" class="chip" data-action="refresh" hidden>重新加载</button>
+    </section>
+    <section class="tvPage tvLogin" id="login" hidden>
+      <header>
+        <span class="brand"><img src="logo.png" alt="" />Bluelayer</span>
+      </header>
+      <div class="tvAccess">
+        <div class="tvIllustration">
+          <img src="globe.webp" alt="" />
+          <h1>登录加速器</h1>
+          <p>使用你的 Bluelayer 账号登录电视。</p>
+        </div>
+        <form id="credentials" class="tvForm">
+          <small>BLUELAYER ID</small>
+          <h2 id="tvStepTitle">输入邮箱</h2>
+          <div class="stepLine"><i></i><i></i></div>
+          <label id="emailStep"
+            >邮箱账号<input
+              id="email"
+              type="email"
+              required
+              autocomplete="username"
+              placeholder="邮箱地址"
+          /></label>
+          <label id="passwordStep" hidden
+            >密码<input
+              id="password"
+              type="password"
+              autocomplete="current-password"
+              placeholder="密码"
+          /></label>
+          <p id="loginMessage" role="status"></p>
+          <button type="button" data-action="tv-next" class="cta" id="tvNext">
+            下一步　→</button
+          ><button class="cta" id="submit" hidden>登录　→</button>
+          <button
+            type="button"
+            class="tvMinor"
+            id="tvPrevious"
+            data-action="tv-prev"
+            hidden
+          >
+            修改邮箱
+          </button>
+        </form>
+      </div>
+      <footer>方向键移动　　 OK 确认　　 返回键返回</footer>
+    </section>
+    <section class="tvPage tvDashboard" id="dashboard" hidden>
+      <header>
+        <span class="brand"><img src="logo.png" alt="" />Bluelayer</span
+        ><button data-action="logout" class="tvOut">退出登录</button>
+      </header>
+      <h1>加速首页</h1>
+      <main class="tvColumns">
+        <section class="tvConnection">
+          <img src="globe.webp" alt="" />
+          <canvas class="tvExitGlobe" aria-hidden="true" hidden></canvas>
+          <div class="tvState pill"><i></i>未连接</div>
+          <section class="tvExit" id="tvExit" aria-label="出口地图" hidden>
+            <div class="tvExitPlace"><span class="rowFlag" id="tvExitFlag" hidden></span><strong id="tvPlace">正在查询出口</strong></div>
+            <div class="tvExitIp"><span>出口 IP</span><b id="tvIp">查询中…</b></div>
+            <div class="tvCatalog">
+              <div><span class="catalogLabel" lang="en">Netflix</span><b id="tvCatalogState">检测中…</b><span id="tvCatalogRegion"></span></div>
+              <button type="button" data-action="tv-diagnostics" aria-label="重新检测出口和 Netflix">重测</button>
+            </div>
+          </section>
+          <div class="tvCurrent">
+            <small>当前线路</small><small class="tvNodeDelay" id="tvNodeDelay"></small>
+            <h2 class="tvLine"><span class="stationBadge" aria-hidden="true"></span><span id="tvNode">未选择线路</span></h2>
+          </div>
+          <p class="tvLinkStatus" id="tvLinkStatus" role="status" hidden></p>
+          <div class="tvActionsLive">
+            <h3>代理模式</h3>
+            <div class="tvModes">
+              <button data-action="mode-rule">智能代理</button
+              ><button data-action="mode-global">全局代理</button>
+            </div>
+            <button
+              data-action="connect"
+              aria-label="启动连接"
+              class="cta tvPower"
+            >
+              启动连接
+            </button>
+          </div>
+        </section>
+        <section class="tvBoard">
+          <header>
+            <h2>选择线路</h2>
+            <div class="tvBoardTools"><span id="tvGroup">🔰国外流量</span>
+              <button type="button" id="tvPing" data-action="ping" aria-label="测试全部线路延迟">测速</button>
+            </div>
+          </header>
+          <div class="allRouteRows"></div>
+        </section>
+      </main>
+      <footer>方向键移动　　 OK 确认　　 返回键返回</footer>
+    </section>
+    <nav hidden id="nav"></nav>
+    <div class="noticeRail"><div id="notice" role="status" hidden></div></div>
+    <div id="overlay" hidden>
+      <section
+        class="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="dialogTitle"
+      >
+        <h2 id="dialogTitle"></h2>
+        <p id="dialogCopy"></p>
+        <button id="confirm" class="primary"></button
+        ><button id="later" data-action="dismiss">稍后再说</button>
+      </section>
+    </div>
+    <script src="flow.js"></script>
+    <script src="land.js"></script>
+    <script src="regions.js"></script>
+    <script src="network.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

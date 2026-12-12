@@ -1,0 +1,195 @@
+--- /dev/null
++++ b/bluelayer_protect_android.go
+@@ -0,0 +1,60 @@
++//go:build android
++
++package main
++
++import (
++	"errors"
++	"net"
++	"os"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/metacubex/mihomo/component/dialer"
++	"golang.org/x/sys/unix"
++)
++
++// The Android app provides its private VpnService socket only for a TV VPN session.
++func init() {
++	for i, arg := range os.Args {
++		if arg != "-bluelayer-protect" || i+1 >= len(os.Args) {
++			continue
++		}
++		name := os.Args[i+1]
++		if !strings.HasPrefix(name, "bluelayer.") || len(name) > 90 {
++			return
++		}
++		os.Args = append(os.Args[:i], os.Args[i+2:]...)
++		dialer.DefaultSocketHook = func(network, address string, raw syscall.RawConn) error {
++			var failure error
++			err := raw.Control(func(fd uintptr) {
++				failure = protectAndroidSocket(name, int(fd))
++			})
++			if err != nil {
++				return err
++			}
++			return failure
++		}
++		return
++	}
++}
++
++func protectAndroidSocket(name string, fd int) error {
++	peer := &net.UnixAddr{Name: "@" + name, Net: "unix"}
++	socket, err := net.DialUnix("unix", nil, peer)
++	if err != nil {
++		return errors.New("bluelayer: socket protection unavailable")
++	}
++	defer socket.Close()
++	if err = socket.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
++		return err
++	}
++	if _, _, err = socket.WriteMsgUnix([]byte{1}, unix.UnixRights(fd), nil); err != nil {
++		return errors.New("bluelayer: socket protection unavailable")
++	}
++	var ack [1]byte
++	if n, err := socket.Read(ack[:]); err != nil || n != 1 || ack[0] != 1 {
++		return errors.New("bluelayer: socket protection failed")
++	}
++	return nil
++}
+--- /dev/null
++++ b/hub/route/bluelayer_check_android.go
+@@ -0,0 +1,114 @@
++//go:build android
++
++package route
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/metacubex/chi"
++	"github.com/metacubex/chi/render"
++	"github.com/metacubex/http"
++	"github.com/metacubex/mihomo/component/ca"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++func init() {
++	registerDeviceChecks = func(r *chi.Mux) { r.Post("/bluelayer/verify", checkAndroidNode); registerLineDiagnostics(r) }
++}
++
++// A slow Android emulator or a server rejecting HEAD may still carry real traffic.
++// Dial the selected adapter explicitly. Rules (including DIRECT) cannot satisfy this check.
++func checkAndroidNode(w http.ResponseWriter, r *http.Request) {
++	var selected struct {
++		Name string `json:"name"`
++	}
++	result := func(stage string) { render.JSON(w, r, render.M{"stage": stage}) }
++	if json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&selected) != nil {
++		result("selection")
++		return
++	}
++	proxy, ok := tunnel.Proxies()[selected.Name]
++	if !ok {
++		result("selection")
++		return
++	}
++	ctx, cancel := context.WithTimeout(r.Context(), 14*time.Second)
++	defer cancel()
++	tlsConfig, err := ca.GetTLSConfig(ca.Option{})
++	if err != nil {
++		result("tls")
++		return
++	}
++	const host = "api.ipify.org"
++	meta := &C.Metadata{NetWork: C.TCP, Type: C.HTTP, Host: host, DstPort: 443}
++	conn, err := proxy.DialContext(ctx, meta)
++	if err != nil {
++		result(androidDialStage(err))
++		return
++	}
++	defer conn.Close()
++	transport := &http.Transport{
++		DialContext:     func(context.Context, string, string) (net.Conn, error) { return conn, nil },
++		TLSClientConfig: tlsConfig, DisableKeepAlives: true, TLSHandshakeTimeout: 9 * time.Second,
++	}
++	defer transport.CloseIdleConnections()
++	client := &http.Client{Transport: transport,
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/?format=json", nil)
++	if err != nil {
++		result("response")
++		return
++	}
++	resp, err := client.Do(req)
++	if err != nil {
++		result("https")
++		return
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		result("response")
++		return
++	}
++	var exit struct {
++		IP string `json:"ip"`
++	}
++	if json.NewDecoder(io.LimitReader(resp.Body, 2048)).Decode(&exit) != nil {
++		result("response")
++		return
++	}
++	ip, err := netip.ParseAddr(exit.IP)
++	if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() {
++		result("response")
++		return
++	}
++	result("ok")
++}
++
++// Only these stage codes cross the controller boundary; upstream addresses and errors stay private.
++func androidDialStage(err error) string {
++	var dns *net.DNSError
++	message := strings.ToLower(err.Error())
++	switch {
++	case strings.Contains(message, "bluelayer: socket protection"):
++		return "protect"
++	case errors.As(err, &dns), strings.Contains(message, "resolve dns"), strings.Contains(message, "no ip address"), strings.Contains(message, "dns resolve"):
++		return "dns"
++	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
++		return "route"
++	case errors.Is(err, syscall.ECONNREFUSED):
++		return "refused"
++	case strings.Contains(message, "certificate"), strings.Contains(message, "tls"):
++		return "tls"
++	default:
++		return "dial"
++	}
++}
+--- a/hub/route/proxies.go
++++ b/hub/route/proxies.go
+@@ -21,9 +21,12 @@
+ 	SwitchProxiesCallback func(sGroup string, sProxy string)
+ )
+ 
++var registerDeviceChecks = func(r *chi.Mux) {}
++
+ func proxyRouter() http.Handler {
+ 	r := chi.NewRouter()
+ 	r.Get("/", getProxies)
++	registerDeviceChecks(r)
+ 
+ 	r.Route("/{name}", func(r chi.Router) {
+ 		r.Use(parseProxyName, findProxyByName)

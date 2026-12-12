@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'"
+    />
+    <title>Bluelayer 加速器</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <section id="loading" class="launchScreen" role="status" aria-live="polite">
+      <img src="logo.png" width="72" height="72" alt="" />
+      <b>Bluelayer</b><p>正在读取账户信息</p>
+      <span class="launchRail" aria-hidden="true"><i></i></span>
+      <button id="retry" class="chip" data-action="refresh" hidden>重新加载</button>
+    </section>
+    <div class="screen phone login handheld" id="login" hidden="">
+      <header class="titlebar">
+        <div class="brand">
+          <img src="logo.png" alt="" /><span>Bluelayer</span>
+        </div>
+        <span class="brandnote">加速器</span><span class="grow"></span>
+      </header>
+      <main class="mobileAccess">
+        <div class="accessGlobe" aria-hidden="true">
+          <img src="globe.webp" alt="" />
+        </div>
+        <form id="credentials" class="loginBox">
+          <div class="formTitle">
+            <span class="eyebrow">BLUELAYER ID</span>
+            <h2>登录账号</h2>
+          </div>
+          <label class="field"
+            ><span>邮箱账号</span>
+            <div class="fieldBox">
+              <input
+                type="email"
+                autocomplete="username"
+                autocapitalize="none"
+                spellcheck="false"
+                id="email"
+                required=""
+              /></div></label
+          ><label class="field"
+            ><span>密码</span>
+            <div class="fieldBox">
+              <input
+                type="password"
+                autocomplete="current-password"
+                autocapitalize="none"
+                spellcheck="false"
+                id="password"
+                required=""
+              /><button
+                type="button"
+                class="eye"
+                aria-label="显示密码"
+                data-action="eye"
+              >
+                <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+                  <path
+                    d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z"
+                  ></path>
+                </svg>
+              </button></div
+          ></label>
+          <div class="rememberRow">
+            <button type="button" class="" data-action="reset">
+              忘记密码？
+            </button>
+          </div>
+          <p id="loginMessage" class="inputErr" role="status"></p>
+          <button type="submit" class="cta" id="submit">
+            登录<svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path d="M3 12h17m-6-6 6 6-6 6"></path>
+            </svg>
+          </button>
+          <div class="formLinks">
+            <button type="button" class="" data-action="register">
+              立即注册</button
+            ><button type="button" class="" data-action="support">
+              联系客服
+            </button>
+          </div>
+        </form>
+      </main>
+    </div>
+    <div class="screen phone map handheld" id="dashboard" hidden="">
+      <header class="titlebar">
+        <div class="brand">
+          <img src="logo.png" alt="" /><span>Bluelayer</span>
+        </div>
+        <span class="brandnote">加速器</span><span class="grow"></span
+        ><button
+          type="button"
+          class="round"
+          aria-label="公告"
+          data-action="notice"
+        >
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path
+              d="M6 9a6 6 0 1 1 12 0c0 6 2 7 3 9H3c1-2 3-3 3-9z M10 20c1 2 3 2 4 0"
+            ></path>
+          </svg>
+        </button>
+      </header>
+      <main class="dashboard">
+        <div class="dashboardTitle">
+          <h1>加速控制台</h1>
+          <span class="pill"><i></i>未连接</span>
+        </div>
+        <button
+          type="button"
+          class="exitCard"
+          aria-label="出口地图"
+          data-action="exit-map"
+        >
+          <span class="mapDetails"
+            ><small
+              ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+                <path
+                  d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0z M3 12h18 M12 3c5 5 5 13 0 18-5-5-5-13 0-18z"
+                ></path>
+              </svg>
+              出口地图</small
+            ><b>尚未连接</b><span class="ipText">连接后显示出口 IP</span></span
+          ><span class="exitGlobe"
+            ><img src="globe.webp" alt="" /><canvas
+              aria-hidden="true"
+              height="640"
+              width="640"
+            ></canvas></span
+          ><i class="expandMap"
+            ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path d="M5 19 19 5M7 5h12v12"></path></svg
+          ></i>
+        </button>
+        <dl class="planSummary">
+          <div>
+            <dt>剩余流量</dt>
+            <dd data-field="remaining">—</dd>
+          </div>
+          <div>
+            <dt>套餐到期时间</dt>
+            <dd data-field="expiry">—</dd>
+          </div>
+        </dl>
+        <div class="phoneModes" role="group" aria-label="代理模式">
+          <button
+            type="button"
+            class=""
+            aria-label="智能代理"
+            aria-pressed="true"
+            data-action="mode-rule"
+          >
+            <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path d="m14 2-10 12h7l-1 8 10-13h-7z"></path></svg
+            >智能代理</button
+          ><button
+            type="button"
+            class=""
+            aria-label="全局代理"
+            aria-pressed="false"
+            data-action="mode-global"
+          >
+            <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path
+                d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0z M3 12h18 M12 3c5 5 5 13 0 18-5-5-5-13 0-18z"
+              ></path></svg
+            >全局代理
+          </button>
+        </div>
+        <div class="routeLabel">
+          <h2>当前线路</h2>
+          <button
+            type="button"
+            class="routeGroup"
+            aria-label="线路分组，国外流量"
+            aria-haspopup="dialog"
+            data-action="groups"
+          >
+            <i class="beg" aria-hidden="true"></i>国外流量<svg
+              aria-hidden="true"
+              class="icon"
+              viewBox="0 0 24 24"
+            >
+              <path d="m6 9 6 6 6-6"></path>
+            </svg></button
+          ><button type="button" class="pingLink" data-action="ping">
+            <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path d="M2 12h4l4-7 4 14 4-7h4"></path></svg
+            >测速
+          </button>
+        </div>
+        <button
+          type="button"
+          class="selectRoute"
+          aria-label="选择线路"
+          data-action="choose"
+        >
+          <span class="stationBadge">—</span
+          ><span class="routeDetails"
+            ><b>当前线路</b><small data-field="line">—</small></span
+          ><span class="switchRoute"
+            ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path d="M4 8h15m-4-4 4 4-4 4M20 16H5m4-4-4 4 4 4"></path></svg
+            >选择线路</span
+          >
+        </button>
+        <section class="trafficPanel" aria-label="近 60 秒上传和下载速率">
+          <div class="trafficHeader">
+            <div class="trafficMetric upload">
+              <span><i></i>上传</span><b data-rate="up">0 B/s</b>
+            </div>
+            <div class="trafficMetric download">
+              <span><i></i>下载</span><b data-rate="down">0 B/s</b>
+            </div>
+          </div>
+          <div class="trafficBody">
+            <div class="trafficAxis" aria-hidden="true">
+              <span class="scaleTop">1 MB/s</span><span>0</span>
+            </div>
+            <svg
+              class="trafficPlot"
+              viewBox="0 0 300 70"
+              preserveAspectRatio="none"
+              role="img"
+              aria-label="最近一分钟的速率变化"
+            >
+              <defs>
+                <linearGradient id="downFill" x1="0" x2="0" y1="0" y2="1">
+                  <stop stop-color="#326ce6" stop-opacity=".23"></stop>
+                  <stop
+                    offset="1"
+                    stop-color="#326ce6"
+                    stop-opacity=".025"
+                  ></stop>
+                </linearGradient>
+                <linearGradient id="upFill" x1="0" x2="0" y1="0" y2="1">
+                  <stop stop-color="#008481" stop-opacity=".16"></stop>
+                  <stop
+                    offset="1"
+                    stop-color="#008481"
+                    stop-opacity=".03"
+                  ></stop>
+                </linearGradient>
+              </defs>
+              <path class="trafficGrid" d="M0 4H300M0 35H300M0 66H300"></path>
+              <path class="downArea" fill="url(#downFill)" d=""></path>
+              <path class="upArea" fill="url(#upFill)" d=""></path>
+              <path class="downLine" d=""></path>
+              <path class="upLine" d=""></path>
+            </svg>
+          </div>
+          <div class="trafficTime" aria-hidden="true">
+            <span>60 秒前</span><span>现在</span>
+          </div>
+        </section>
+      </main>
+      <div class="phoneConnect">
+        <button
+          type="button"
+          class="cta phonePower"
+          aria-label="启动连接"
+          data-connected="false"
+          data-action="connect"
+        >
+          <span class="powerMark"
+            ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path d="M12 2v10 M6 5a8.5 8.5 0 1 0 12 0"></path></svg></span
+          ><span>启动连接</span>
+        </button>
+      </div>
+    </div>
+    <div class="screen phone routes handheld" id="routes" hidden="">
+      <header class="titlebar">
+        <div class="brand">
+          <img src="logo.png" alt="" /><span>Bluelayer</span>
+        </div>
+        <span class="brandnote">加速器</span><span class="grow"></span
+        ><button
+          type="button"
+          class="round"
+          aria-label="公告"
+          data-action="notice"
+        >
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path
+              d="M6 9a6 6 0 1 1 12 0c0 6 2 7 3 9H3c1-2 3-3 3-9z M10 20c1 2 3 2 4 0"
+            ></path>
+          </svg>
+        </button>
+      </header>
+      <div class="pageTitle">
+        <div class="eyebrow">ROUTE DIRECTORY</div>
+        <h1>线路大厅</h1>
+      </div>
+      <div class="routeMain">
+        <div class="routeTools">
+          <button type="button" class="chip" data-action="groups">
+            <i class="beg" aria-hidden="true"></i>国外流量<svg
+              aria-hidden="true"
+              class="icon"
+              viewBox="0 0 24 24"
+            >
+              <path d="m6 9 6 6 6-6"></path>
+            </svg></button
+          ><button type="button" class="chip" data-action="mode-toggle">
+            <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path d="M3 6h18M3 12h18M3 18h18M9 4v4m7 2v4m-8 2v4"></path></svg
+            >智能代理<svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path d="m6 9 6 6 6-6"></path>
+            </svg>
+          </button>
+        </div>
+        <section class="routeList" aria-label="全部线路">
+          <div class="allRoutesHead">
+            <span>全部线路 <b>0</b></span
+            ><button
+              type="button"
+              class="pingLink"
+              aria-label="测试线路延迟"
+              data-action="ping"
+            >
+              <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+                <path d="M2 12h4l4-7 4 14 4-7h4"></path></svg
+              >测速
+            </button>
+          </div>
+          <div class="allRouteRows">
+            <p class="emptyRoute" data-field="line"></p>
+          </div>
+        </section>
+      </div>
+      <div class="transport">
+        <div>
+          <span class="pill"><i></i>未连接</span><strong>未选择线路</strong>
+        </div>
+        <span class="grow"></span
+        ><button
+          type="button"
+          class="cta phonePower"
+          aria-label="启动连接"
+          data-connected="false"
+          data-action="connect"
+        >
+          <span class="powerMark"
+            ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path d="M12 2v10 M6 5a8.5 8.5 0 1 0 12 0"></path></svg></span
+          ><span>启动连接</span>
+        </button>
+      </div>
+    </div>
+    <div class="screen phone wallet handheld" id="wallet" hidden="">
+      <header class="titlebar">
+        <div class="brand">
+          <img src="logo.png" alt="" /><span>Bluelayer</span>
+        </div>
+        <span class="brandnote">加速器</span><span class="grow"></span
+        ><button
+          type="button"
+          class="round"
+          aria-label="公告"
+          data-action="notice"
+        >
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path
+              d="M6 9a6 6 0 1 1 12 0c0 6 2 7 3 9H3c1-2 3-3 3-9z M10 20c1 2 3 2 4 0"
+            ></path>
+          </svg>
+        </button>
+      </header>
+      <div class="pageTitle">
+        <div class="eyebrow">MEMBER WALLET</div>
+        <h1>会员钱包</h1>
+      </div>
+      <div class="walletBody">
+        <div class="pass">
+          <div class="passCore">
+            <img class="seal" src="seal.webp" alt="" />
+            <div class="ticketHead">
+              <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+                <path d="M2 5h20v14H2zM2 10h20m-16 5h6"></path></svg
+              >会员通行证
+            </div>
+            <div class="vip" data-field="level">—</div>
+            <div class="cardInfo">
+              <div><span>剩余流量</span><b data-field="remaining">—</b></div>
+              <div><span>套餐到期</span><b data-field="expiry">—</b></div>
+            </div>
+          </div>
+          <div class="stub">
+            <i class="barcode"></i
+            ><button type="button" class="" data-action="shop">
+              <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+                <path
+                  d="M3 7h18v4a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4z M15 7v2m0 3v1m0 3v2"
+                ></path></svg
+              >购买套餐
+              <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+                <path d="M3 12h17m-6-6 6 6-6 6"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="walletCash pane">
+          <div>
+            <span>账户余额</span><strong data-field="balance">—</strong>
+          </div>
+          <i class="grow"></i
+          ><button type="button" class="chip" data-action="recharge">
+            <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+              <path
+                d="M3 6h16l-1-3L4 5z M3 7h18v13H3z M16 12h5v4h-5z"
+              ></path></svg
+            >余额充值
+          </button>
+        </div>
+        <div class="walletTitle"><h2>账户服务</h2></div>
+        <button type="button" class="entry" data-action="support">
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path
+              d="M4 14v-3a8 8 0 0 1 16 0v5a3 3 0 0 1-3 3h-3 M4 12h3v5H4z M17 12h3v5h-3z"
+            ></path></svg
+          ><span>联系客服</span
+          ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path d="m9 5 7 7-7 7"></path>
+          </svg></button
+        ><button type="button" class="entry" data-action="invite">
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path
+              d="M9 13a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M2 21a7 7 0 0 1 14 0 M19 6v7m-3.5-3.5h7"
+            ></path></svg
+          ><span>邀请返利</span
+          ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path d="m9 5 7 7-7 7"></path>
+          </svg></button
+        ><button type="button" class="entry" data-action="notice">
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path
+              d="M6 9a6 6 0 1 1 12 0c0 6 2 7 3 9H3c1-2 3-3 3-9z M10 20c1 2 3 2 4 0"
+            ></path></svg
+          ><span>公告</span
+          ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path d="m9 5 7 7-7 7"></path>
+          </svg></button
+        ><button type="button" class="entry" data-action="logout">
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path d="M10 4H4v16h6M9 12h12m-4-4 4 4-4 4"></path></svg
+          ><span>退出登录</span
+          ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path d="m9 5 7 7-7 7"></path>
+          </svg>
+        </button>
+        <div class="between">
+          <span class="profileTag" data-field="account">—</span
+          ><button class="chip" data-action="refresh">刷新账户</button>
+        </div>
+      </div>
+    </div>
+    <nav class="phoneNav" aria-label="主导航" id="nav" hidden="">
+      <button type="button" class="" aria-label="加速" data-action="home">
+        <span class="navIcon"
+          ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path d="m3 10 9-7 9 7v10h-7v-6h-4v6H3z"></path></svg></span
+        >加速</button
+      ><button type="button" class="" aria-label="线路" data-action="routes">
+        <span class="navIcon"
+          ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path d="M4 6h8l3 5h5 M4 18h7l4-7 M17 8l3 3-3 3"></path></svg></span
+        >线路</button
+      ><button type="button" class="" aria-label="我的" data-action="wallet">
+        <span class="navIcon"
+          ><svg aria-hidden="true" class="icon" viewBox="0 0 24 24">
+            <path
+              d="M12 12a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9z M4 21a8 8 0 0 1 16 0"
+            ></path></svg></span
+        >我的
+      </button>
+    </nav>
+    <div class="noticeRail"><div id="notice" role="status" hidden></div></div>
+    <div id="overlay" hidden>
+      <section
+        class="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="dialogTitle"
+      >
+        <h2 id="dialogTitle"></h2>
+        <p id="dialogCopy"></p>
+        <button id="confirm" class="primary"></button
+        ><button id="later" data-action="dismiss">稍后再说</button>
+      </section>
+    </div>
+    <script src="flow.js"></script>
+    <script src="land.js"></script>
+    <script src="regions.js"></script>
+    <script src="network.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
