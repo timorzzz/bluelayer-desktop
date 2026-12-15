@@ -1,0 +1,87 @@
+name: Package Bluelayer 1.0.7-beta.4 with fixed WebView2
+on:
+  push:
+    branches: [packaging/windows-1.0.7-beta.4-webview2]
+    paths:
+      - .github/workflows/webview2-beta4.yml
+      - packaging/webview2-beta4.ps1
+      - packaging/webview2-beta4.nsh
+permissions:
+  contents: read
+env:
+  HUSKY: '0'
+  RUSTUP_TOOLCHAIN: '1.91.0'
+  BLUELAYER_BUILD_TARGET: x86_64-pc-windows-msvc
+  RELEASE_TAG: v1.0.7-beta.4
+  INSTALLER: Bluelayer_1.0.7-beta.4_x64_fixed_webview2-setup.exe
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify release sources and fetch the existing installation payload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse "$RELEASE_TAG^{commit}")" = a4aaaf8bc0f52756a8dfbf883425bb932f32579c
+          git diff --exit-code "$RELEASE_TAG" -- src src-tauri crates scripts Cargo.toml Cargo.lock package.json pnpm-lock.yaml
+          gh release download "$RELEASE_TAG" -p 'Bluelayer_1.0.7-beta.4_x64-setup.exe'
+          grep 'x64-setup.exe$' docs/SHA256SUMS-1.0.7-beta.4.txt | sha256sum -c -
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+      - name: Install build tools
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          pnpm install --frozen-lockfile
+      - name: Prepare original binaries and fixed x64 runtime
+        shell: pwsh
+        run: ./packaging/webview2-beta4.ps1 -Stage prepare
+      - name: Build x64 application and NSIS installer
+        shell: bash
+        run: |
+          pnpm tauri build --ci --target "$BLUELAYER_BUILD_TARGET" --bundles nsis -- --locked
+      - name: Check installed payload and Microsoft signature
+        shell: pwsh
+        run: ./packaging/webview2-beta4.ps1 -Stage verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bluelayer-webview2-x64
+          path: verified/*
+          if-no-files-found: error
+          compression-level: 0
+  attach:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Bluelayer-webview2-x64
+      - name: Add verified installer to existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum -c "$INSTALLER.sha256"
+          gh release view "$RELEASE_TAG" --json assets > assets.json
+          jq -e '.assets[] | select(.name=="Bluelayer_1.0.7-beta.4_x64-setup.exe" and .digest=="sha256:0aee77991683b5395d96eef03852783adee4e42a83c330d11bb83468c2d9fcc5")' assets.json
+          for asset in "$INSTALLER" "$INSTALLER.sha256"; do
+            digest="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
+            remote=$(jq -r --arg name "$asset" '.assets[] | select(.name==$name) | .digest' assets.json)
+            if [ -z "$remote" ]; then
+              gh release upload "$RELEASE_TAG" "$asset"
+              gh release view "$RELEASE_TAG" --json assets > assets.json
+            fi
+            jq -e --arg name "$asset" --arg digest "$digest" '.assets[] | select(.name==$name and .digest==$digest) | {name,size,digest,url}' assets.json
+          done
