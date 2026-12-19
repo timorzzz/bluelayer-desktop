@@ -27,12 +27,14 @@ jobs:
           grep -qw update-desktop-database unpacked/DEBIAN/postinst
           grep -q '^Depends: ' unpacked/DEBIAN/control
           sed -i '/^Depends: /s/$/, desktop-file-utils/' unpacked/DEBIAN/control
+          # dpkg-deb -R created DEBIAN/ and changed the timestamp on the root directory.
+          dpkg-deb --fsys-tarfile "incoming/$file" | tar --extract --directory=unpacked --no-recursion ./
           mkdir verified
           dpkg-deb --root-owner-group -Zxz -z5 --build unpacked "verified/$file"
           dpkg-deb -f "verified/$file" Version Architecture Depends
           dpkg-deb -R "verified/$file" repacked
           diff -qr unpacked repacked
-          for dir in incoming verified; do dpkg-deb --fsys-tarfile "$dir/$file" | tar --list --numeric-owner --verbose > "$dir.contents"; done
+          for dir in incoming verified; do dpkg-deb --fsys-tarfile "$dir/$file" | sha256sum > "$dir.contents"; done
           diff -u incoming.contents verified.contents
           (cd verified && sha256sum "$file" | tee SHA256.txt)
       - name: Check dependency resolution in a clean minimal Jammy container
