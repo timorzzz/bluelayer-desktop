@@ -1,4 +1,4 @@
-use super::{CoreManager, RunningMode};
+use super::{CoreManager, RunningMode, choices::SavedChoices};
 use crate::cmd::StringifyErr as _;
 use crate::config::{Config, IVerge};
 use crate::core::handle::Handle;
@@ -51,8 +51,16 @@ impl CoreManager {
     }
 
     pub async fn restart_core(&self) -> Result<()> {
-        logging!(info, Type::Core, "Restarting core");
         let _guard = self.lifecycle.lock().await;
+        let choices = SavedChoices::capture().await;
+        self.restart_inner().await?;
+        SavedChoices::restore(choices).await;
+        Ok(())
+    }
+
+    /// Caller owns the lifecycle lock and restores its original selection after verification.
+    pub(super) async fn restart_inner(&self) -> Result<()> {
+        logging!(info, Type::Core, "Restarting core");
         self.stop_inner().await?;
         self.start_inner().await
     }

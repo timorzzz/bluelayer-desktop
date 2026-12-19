@@ -644,6 +644,19 @@ test("only digests survive a restart and only still-present selectors are restor
 	assert.equal(cold.options.selections.length, 0);
 });
 
+test("a same-session refresh leaves newer native tray choices intact", async () => {
+	const x = boot();
+	await x.svc.loginBluelayer("fixture", "fake");
+	await x.selection.rememberManagedChoice(x.selection.currentSelectionScope(), "GLOBAL", "previous");
+	x.options.onProxies = () => ({ proxies: {
+		GLOBAL: { type: "Selector", all: ["previous", "from-tray"], now: "from-tray" },
+		"from-tray": { type: "Socks5" },
+	} });
+	await x.svc.refreshBluelayerSubscription();
+	assert.equal(x.stats().activated, 2);
+	assert.deepEqual(x.options.selections, []);
+});
+
 test("native rejection never displays its URL or logs it in diagnostics", async () => {
 	const x = boot();
 	x.options.rejectLoad = true;

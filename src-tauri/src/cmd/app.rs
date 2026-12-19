@@ -20,6 +20,9 @@ pub struct BluelayerHttpRequest {
     body: Option<StdString>,
     timeout: Option<u64>,
     proxy_strategy: Option<StdString>,
+    // Only native subscription loading may opt into this path.
+    #[serde(skip)]
+    managed: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -50,6 +53,7 @@ pub(super) async fn fetch_managed_yaml(url: StdString) -> CmdResult<StdString> {
         body: None,
         timeout: Some(30_000),
         proxy_strategy: None,
+        managed: true,
     })
     .await?;
     if !(200..300).contains(&response.status) {
@@ -120,6 +124,7 @@ async fn send_bluelayer_http_request(
     let started = Instant::now();
     let mut client_builder = reqwest::Client::builder()
         .use_rustls_tls()
+        .https_only(request.managed)
         .no_proxy()
         .connect_timeout(timeout)
         .timeout(timeout)
@@ -144,7 +149,7 @@ async fn send_bluelayer_http_request(
         builder = builder.body(body.to_string());
     }
 
-    let response = builder
+    let mut response = builder
         .send()
         .await
         .inspect_err(|error| {
@@ -159,6 +164,27 @@ async fn send_bluelayer_http_request(
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         super::log_bluelayer_http_failure(url, proxy_url.is_some(), started.elapsed(), Some(status), None);
+    }
+    if request.managed {
+        use crate::config::memory::MAX_BYTES;
+        let mut body = Vec::new();
+        if (200..300).contains(&status) {
+            if response.content_length().is_some_and(|n| n > MAX_BYTES as u64) {
+                return Err("订阅内容过大".into());
+            }
+            while let Some(chunk) = response.chunk().await.map_err(|_| "订阅读取失败")? {
+                if chunk.len() > MAX_BYTES.saturating_sub(body.len()) {
+                    return Err("订阅内容过大".into());
+                }
+                body.extend_from_slice(&chunk);
+            }
+        }
+        let text = StdString::from_utf8(body).map_err(|_| "订阅编码无效")?;
+        return Ok(BluelayerHttpResponse {
+            status,
+            headers: Vec::new(),
+            text,
+        });
     }
     let headers = response
         .headers()

@@ -1,3 +1,4 @@
+pub(crate) mod choices;
 mod config;
 pub(super) mod input;
 mod lifecycle;

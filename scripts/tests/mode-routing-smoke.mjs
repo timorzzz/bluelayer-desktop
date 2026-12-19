@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -108,7 +108,7 @@ try {
 	await new Promise((done) => reservation.close(done));
 	for (const restart of [false, true]) {
 		// Generated synthetic config only; never load or modify the user's profile.
-		const config = `mixed-port: ${mixedPort}\nbind-address: 127.0.0.1\nmode: ${restart ? "global" : "rule"}\nlog-level: warning\nipv6: false\ndns: {enable: false}\nprofile: {store-selected: true}\nproxies:\n  - {name: test-node, type: socks5, server: 127.0.0.1, port: ${socksPort}}\nproxy-groups:\n  - {name: test-group, type: select, proxies: [test-node, DIRECT]}\nrules: ["MATCH,test-group"]\n`;
+		const config = `mixed-port: ${mixedPort}\nbind-address: 127.0.0.1\nmode: ${restart ? "global" : "rule"}\nlog-level: warning\nipv6: false\ndns: {enable: false}\nprofile: {store-selected: false}\nproxies:\n  - {name: test-node, type: socks5, server: 127.0.0.1, port: ${socksPort}}\nproxy-groups:\n  - {name: test-group, type: select, proxies: [test-node, DIRECT]}\nrules: ["MATCH,test-group"]\n`;
 		core = spawn(
 			binary,
 			[
@@ -168,8 +168,14 @@ try {
 			0,
 			`Real mode/traffic smoke failed (restart=${restart})`,
 		);
-		await sleep(1100); // Allow the core's selected-choice cache to flush before restart.
+		await sleep(1100); // Give an accidental write-back time to reach the core cache.
 		await stopCore();
+		for (const file of await readdir(directory, {recursive: true, withFileTypes: true})) {
+			if (!file.isFile()) continue;
+			assert(!/\.ya?ml$/i.test(file.name), "Unexpected runtime YAML");
+			const bytes = await readFile(join(file.parentPath, file.name));
+			assert(!bytes.includes("test-node") && !bytes.includes("test-group"), "Selector leaked into the core cache");
+		}
 	}
 	console.log(`Real mode, traffic and restart smoke passed for ${target}`);
 } finally {

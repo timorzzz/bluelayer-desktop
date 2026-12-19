@@ -265,9 +265,20 @@ mod tests {
         let traffic =
             || async { Ok::<_, anyhow::Error>(http.get(&destination).send().await?.error_for_status()?.text().await?) };
         if std::env::var("BLUELAYER_SMOKE_RESTART").is_ok() {
+            use crate::core::manager::choices::Selectors;
             assert_eq!(api.config().await?["mode"], "global");
+            let current = api.proxies().await?;
+            assert_eq!(current["proxies"]["GLOBAL"]["now"], "DIRECT");
+            // Prior state is synthetic. Exercise the exact same in-memory replay path as the UI.
+            let previous = json!({"proxies":{
+                "GLOBAL":{"type":"Selector","now":"test-node"},
+                "test-group":{"type":"Selector","now":"DIRECT"}
+            }});
+            Selectors::read(&previous).replay(&client, &socket, &current).await?;
             assert_eq!(api.proxies().await?["proxies"]["GLOBAL"]["now"], "test-node");
+            assert_eq!(api.proxies().await?["proxies"]["test-group"]["now"], "DIRECT");
             assert_eq!(traffic().await?, "PROXIED");
+            client.select_node_for_group("test-group", "test-node").await?;
         } else {
             assert_eq!(api.config().await?["mode"], "rule");
             assert_eq!(traffic().await?, "PROXIED");

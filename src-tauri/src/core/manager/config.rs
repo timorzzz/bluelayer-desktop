@@ -1,4 +1,4 @@
-use super::{CoreManager, RunningMode};
+use super::{CoreManager, RunningMode, choices::SavedChoices};
 use crate::{
     config::{
         Config,
@@ -105,6 +105,8 @@ impl CoreManager {
             .ok_or_else(|| anyhow!("Missing runtime configuration"))?;
         let path = dirs::ipc_path().map_err(|_| anyhow!("Core IPC unavailable"))?;
         let socket = path.to_string_lossy();
+        let _lifecycle = self.lifecycle.lock().await;
+        let choices = SavedChoices::capture().await;
         if self.reload_config(&socket, &yaml, config).await.is_err() {
             anyhow::ensure!(!handle::Handle::global().is_exiting(), "application is exiting");
             logging!(
@@ -120,13 +122,17 @@ impl CoreManager {
                 runtime.discard();
                 if let Some(previous) = runtime.data_arc().config.as_ref()
                     && !handle::Handle::global().is_exiting()
-                    && self.restart_and_confirm(&socket, previous).await.is_err()
                 {
-                    logging!(error, Type::Core, "Could not restore previous core configuration");
+                    if self.restart_and_confirm(&socket, previous).await.is_ok() {
+                        SavedChoices::restore(choices).await;
+                    } else {
+                        logging!(error, Type::Core, "Could not restore previous core configuration");
+                    }
                 }
                 return Err(anyhow!("Core configuration could not be applied"));
             }
         }
+        SavedChoices::restore(choices).await;
         logging!(info, Type::Core, "Runtime configuration verified");
         Ok((true, String::new()))
     }
@@ -141,7 +147,7 @@ impl CoreManager {
     }
 
     async fn restart_and_confirm(&self, socket: &str, config: &Mapping) -> Result<()> {
-        self.restart_core().await?;
+        self.restart_inner().await?;
         // A spawned process may still be booting or may have exited without applying the draft.
         confirm_runtime(socket, config, Duration::from_secs(10)).await
     }
@@ -209,9 +215,111 @@ fn runtime_matches(expected: &Mapping, general: &serde_json::Value, routes: &ser
 
 #[cfg(test)]
 mod memory_tests {
-    use super::runtime_matches;
+    use super::{confirm_runtime, reload_config_at, runtime_matches};
+    use crate::core::manager::input;
+    use anyhow::{Context as _, Result, ensure};
     use serde_json::json;
     use serde_yaml_ng::Mapping;
+    use std::{env, fs, net::TcpListener, path::Path, process::Command, time::Duration};
+
+    #[tokio::test]
+    async fn real_core_confirms_startup_hot_reload_and_clear() -> Result<()> {
+        let Ok(target) = env::var("BLUELAYER_BUILD_TARGET") else {
+            ensure!(env::var_os("CI").is_none(), "Missing BLUELAYER_BUILD_TARGET in CI");
+            return Ok(());
+        };
+        ensure!(
+            matches!(
+                target.as_str(),
+                "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu" | "aarch64-apple-darwin" | "x86_64-apple-darwin"
+            ),
+            "Unexpected test target"
+        );
+        for core in ["bluelayer-mihomo", "bluelayer-mihomo-alpha"] {
+            let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("sidecar")
+                .join(format!("{core}-{target}{}", env::consts::EXE_SUFFIX));
+            exercise_memory_core(&binary)
+                .await
+                .with_context(|| format!("Testing {core}"))?;
+        }
+        Ok(())
+    }
+
+    async fn exercise_memory_core(binary: &Path) -> Result<()> {
+        let id = nanoid::nanoid!(12);
+        let home = env::temp_dir().join(format!("bl-{id}"));
+        fs::create_dir(&home)?;
+        scopeguard::defer! { let _ = fs::remove_dir_all(&home); }
+        #[cfg(windows)]
+        let socket = format!(r"\\.\pipe\bl-{id}");
+        #[cfg(unix)]
+        let socket = home.join("m.sock").to_string_lossy().into_owned();
+        let command = || {
+            let mut cmd = Command::new(binary);
+            cmd.current_dir(&home);
+            // In particular, don't inherit TCP controller overrides or post-up scripts.
+            for (key, _) in env::vars_os() {
+                if key.to_string_lossy().to_ascii_uppercase().starts_with("CLASH_") {
+                    cmd.env_remove(key);
+                }
+            }
+            input::core_command(cmd, &home, Some(&socket))
+        };
+        // Reserve distinct loopback proxy ports. The controller is local IPC only.
+        let first = TcpListener::bind(("127.0.0.1", 0))?;
+        let second = TcpListener::bind(("127.0.0.1", 0))?;
+        let fixture = |mode: &str, port: u16, name: &str| {
+            let routes = if name.is_empty() {
+                "proxies: []\nproxy-groups: []".to_owned()
+            } else {
+                format!(
+                    "proxies: [{{name: {name}, type: socks5, server: 127.0.0.1, port: 65534}}]\nproxy-groups: [{{name: {name}-group, type: select, proxies: [{name}, DIRECT]}}]"
+                )
+            };
+            format!(
+                "mode: {mode}\nport: {port}\nallow-lan: false\ntun: {{enable: false}}\nexternal-controller: ''\nexternal-controller-tls: ''\nlog-level: silent\ndns: {{enable: false}}\nprofile: {{store-selected: false}}\n{routes}\nrules: [\"MATCH,DIRECT\"]\n"
+            )
+        };
+        let initial = fixture("rule", first.local_addr()?.port(), "old-node");
+        let updated = fixture("global", second.local_addr()?.port(), "new-node");
+        let cleared = fixture("direct", 0, "");
+        let timeout = Duration::from_secs(20);
+        drop(first);
+        let mut child = input::spawn_with_config(command(), &initial).await?;
+        let result = async {
+            confirm_runtime(&socket, &serde_yaml_ng::from_str(&initial)?, timeout)
+                .await
+                .context("startup")?;
+            drop(second);
+            reload_config_at(&socket, &updated).await?;
+            confirm_runtime(&socket, &serde_yaml_ng::from_str(&updated)?, timeout)
+                .await
+                .context("hot reload")?;
+            reload_config_at(&socket, &cleared).await?;
+            confirm_runtime(&socket, &serde_yaml_ng::from_str(&cleared)?, timeout)
+                .await
+                .context("clear")?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        child.kill().await?;
+        result?;
+
+        // Logout restarts the process, so verify that no prior route survives a fresh stdin start.
+        let mut child = input::spawn_with_config(command(), &cleared).await?;
+        let result = confirm_runtime(&socket, &serde_yaml_ng::from_str(&cleared)?, timeout).await;
+        child.kill().await?;
+        result.context("restart after clear")?;
+        for entry in fs::read_dir(&home)? {
+            let path = entry?.path();
+            ensure!(
+                !matches!(path.extension().and_then(|ext| ext.to_str()), Some("yaml" | "yml")),
+                "Unexpected YAML file"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn checks_ports_mode_tun_and_complete_routes_before_commit() -> anyhow::Result<()> {

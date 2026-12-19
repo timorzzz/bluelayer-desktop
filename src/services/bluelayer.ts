@@ -14,6 +14,7 @@ import {
 	writeBluelayerDiagnostic,
 } from "@/services/cmds";
 import {
+	currentSelectionScope,
 	restoreManagedChoices,
 	setSelectionScope,
 	sha256,
@@ -868,8 +869,13 @@ async function loadRoutes(generation: number, baseUrl: string, subscriptionUrl: 
 		});
 
 	checkSession(generation);
+	// The native transaction already transferred live tray, mode and UI choices.
+	// An older digest must never overwrite them during a refresh in this session.
+	const restoreFromStorage = currentSelectionScope()?.hash !== subscriptionHash;
 	setSelectionScope(subscriptionHash);
-	await restoreManagedChoices(getMihomoProxies, selectNodeForGroup).catch(() => {});
+	if (restoreFromStorage) {
+		await restoreManagedChoices(getMihomoProxies, selectNodeForGroup).catch(() => {});
+	}
 	checkSession(generation);
 	await refreshRouteQueries();
 	checkSession(generation);
