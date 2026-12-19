@@ -155,7 +155,7 @@ type BluelayerState = {
 };
 
 const defaultState: BluelayerState = {
-	panel: null;
+	panel: null,
 	ready: false,
 	checking: false,
 	authenticated: false,
