@@ -24,20 +24,13 @@ pub async fn switch_proxy_node(group_name: &str, proxy_name: &str) {
         .await
     {
         Ok(_) => {
-            logging!(info, Type::Tray, "切换代理成功: {} -> {}", group_name, proxy_name);
+            logging!(info, Type::Tray, "切换代理成功");
             let _ = handle::Handle::app_handle().emit("verge://refresh-proxy-config", ());
             let _ = tray::Tray::global().update_menu().await;
             return;
         }
-        Err(err) => {
-            logging!(
-                error,
-                Type::Tray,
-                "切换代理失败: {} -> {}, 错误: {:?}",
-                group_name,
-                proxy_name,
-                err
-            );
+        Err(_) => {
+            logging!(error, Type::Tray, "切换代理失败");
         }
     }
 
@@ -47,18 +40,11 @@ pub async fn switch_proxy_node(group_name: &str, proxy_name: &str) {
         .await
     {
         Ok(_) => {
-            logging!(info, Type::Tray, "代理切换回退成功: {} -> {}", group_name, proxy_name);
+            logging!(info, Type::Tray, "代理切换回退成功");
             let _ = tray::Tray::global().update_menu().await;
         }
-        Err(err) => {
-            logging!(
-                error,
-                Type::Tray,
-                "代理切换最终失败: {} -> {}, 错误: {:?}",
-                group_name,
-                proxy_name,
-                err
-            );
+        Err(_) => {
+            logging!(error, Type::Tray, "代理切换最终失败");
         }
     }
 }

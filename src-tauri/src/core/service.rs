@@ -1,10 +1,10 @@
 use crate::{
-    config::{Config, IClashTemp},
+    config::Config,
     core::{logger::Logger, tray::Tray},
     utils::dirs,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
-use clash_verge_logging::{Type, logging, logging_error};
+use clash_verge_logging::{Type, logging};
 use clash_verge_service_ipc::CoreConfig;
 use compact_str::CompactString;
 use once_cell::sync::Lazy;
@@ -44,8 +44,9 @@ fn uninstall_service() -> Result<()> {
     use runas::Command as RunasCommand;
     use std::os::windows::process::CommandExt as _;
 
-    let staged = prepare_windows_service_binaries()?;
-    let uninstall_path = staged.uninstall_path;
+    // A previous version can still be executing from service-bin. Do not
+    // overwrite or delete that binary until the SCM has stopped the service.
+    let uninstall_path = dirs::service_path()?.with_file_name(format!("{}.exe", dirs::SERVICE_UNINSTALL_NAME));
 
     if !uninstall_path.exists() {
         bail!(format!("uninstaller not found: {uninstall_path:?}"));
@@ -77,8 +78,7 @@ fn install_service() -> Result<()> {
     use runas::Command as RunasCommand;
     use std::os::windows::process::CommandExt as _;
 
-    let staged = prepare_windows_service_binaries()?;
-    let install_path = staged.install_path;
+    let install_path = prepare_windows_service_binaries()?;
 
     if !install_path.exists() {
         bail!(format!("installer not found: {install_path:?}"));
@@ -117,18 +117,10 @@ fn install_service() -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-struct WindowsServiceBinaries {
-    install_path: PathBuf,
-    uninstall_path: PathBuf,
-}
-
-#[cfg(target_os = "windows")]
-fn prepare_windows_service_binaries() -> Result<WindowsServiceBinaries> {
+fn prepare_windows_service_binaries() -> Result<PathBuf> {
     let source_binary = dirs::service_path()?;
     let source_install = source_binary.with_file_name(format!("{}.exe", dirs::SERVICE_INSTALL_NAME));
-    let source_uninstall = source_binary.with_file_name(format!("{}.exe", dirs::SERVICE_UNINSTALL_NAME));
-
-    for path in [&source_binary, &source_install, &source_uninstall] {
+    for path in [&source_binary, &source_install] {
         if !path.exists() {
             bail!(format!("service binary not found: {path:?}"));
         }
@@ -147,20 +139,9 @@ fn prepare_windows_service_binaries() -> Result<WindowsServiceBinaries> {
             .file_name()
             .ok_or_else(|| anyhow!("failed to resolve service installer file name: {source_install:?}"))?,
     );
-    let staged_uninstall = stage_dir.join(
-        source_uninstall
-            .file_name()
-            .ok_or_else(|| anyhow!("failed to resolve service uninstaller file name: {source_uninstall:?}"))?,
-    );
-
     copy_windows_service_binary(&source_binary, &staged_binary)?;
     copy_windows_service_binary(&source_install, &staged_install)?;
-    copy_windows_service_binary(&source_uninstall, &staged_uninstall)?;
-
-    Ok(WindowsServiceBinaries {
-        install_path: staged_install,
-        uninstall_path: staged_uninstall,
-    })
+    Ok(staged_install)
 }
 
 #[cfg(target_os = "windows")]
@@ -533,7 +514,7 @@ fn force_reinstall_service() -> Result<()> {
 }
 
 /// 尝试使用服务启动core
-pub(super) async fn start_with_existing_service(config_file: &PathBuf) -> Result<()> {
+pub(super) async fn start_with_existing_service(config_yaml: &str) -> Result<()> {
     logging!(info, Type::Service, "尝试使用现有服务启动核心");
 
     let verge_config = Config::verge().await;
@@ -545,9 +526,9 @@ pub(super) async fn start_with_existing_service(config_file: &PathBuf) -> Result
 
     let payload = clash_verge_service_ipc::ClashConfig {
         core_config: CoreConfig {
-            config_path: dirs::path_to_str(config_file)?.into(),
+            config_yaml: config_yaml.to_owned(),
             core_path: dirs::path_to_str(&bin_path)?.into(),
-            core_ipc_path: IClashTemp::guard_external_controller_ipc(),
+            core_ipc_path: dirs::path_to_str(&dirs::ipc_path()?)?.into(),
             config_dir: dirs::path_to_str(&dirs::app_home_dir()?)?.into(),
         },
         log_config: Logger::global().service_writer_config()?,
@@ -555,26 +536,36 @@ pub(super) async fn start_with_existing_service(config_file: &PathBuf) -> Result
 
     let response = clash_verge_service_ipc::start_clash(&payload)
         .await
-        .context("无法连接到 Bluelayer Service")?;
-
-    if response.code > 0 {
-        let err_msg = response.message;
-        logging!(error, Type::Service, "启动核心失败: {}", err_msg);
-        bail!(err_msg);
+        .map_err(|_| anyhow!("服务启动失败，请检查服务版本及运行配置大小"))?;
+    if response.code != 0 {
+        bail!("服务未能启动内核");
     }
 
     logging!(info, Type::Service, "服务成功启动核心");
     Ok(())
 }
 
+// Called only after Mihomo accepted a hot reload. Never keep a stale watchdog
+// configuration if the client and daemon disagree about the running core.
+pub(crate) async fn sync_service_runtime(config_yaml: &str) -> Result<()> {
+    let response = clash_verge_service_ipc::sync_runtime(config_yaml)
+        .await
+        .map_err(|_| anyhow!("服务同步失败"))?;
+    if response.code != 0 {
+        bail!("服务需要重新启动内核");
+    }
+    Ok(())
+}
+
 // 以服务启动core
-pub(super) async fn run_core_by_service(config_file: &PathBuf) -> Result<()> {
+pub(super) async fn run_core_by_service(config_yaml: &str) -> Result<()> {
+    anyhow::ensure!(!config_yaml.trim().is_empty(), "运行配置为空");
     logging!(info, Type::Service, "正在尝试通过服务启动核心");
 
     SERVICE_MANAGER.lock().await.refresh().await?;
 
     logging!(info, Type::Service, "服务已运行且版本匹配，直接使用");
-    start_with_existing_service(config_file).await
+    start_with_existing_service(config_yaml).await
 }
 
 pub(super) async fn get_clash_logs_by_service() -> Result<Vec<CompactString>> {
@@ -636,8 +627,10 @@ async fn wait_for_service_ipc(status: &mut ServiceManager, reason: &str) -> Resu
     let error = loop {
         attempts += 1;
         let attempt_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(750));
-        let error = match tokio::time::timeout_at(attempt_deadline, clash_verge_service_ipc::connect()).await {
-            Ok(Ok(_)) => {
+        let error = match tokio::time::timeout_at(attempt_deadline, clash_verge_service_ipc::get_version()).await {
+            Ok(Ok(version))
+                if version.code == 0 && version.data.as_deref() == Some(clash_verge_service_ipc::VERSION) =>
+            {
                 status.0 = ServiceStatus::Ready;
                 logging!(
                     info,
@@ -648,6 +641,7 @@ async fn wait_for_service_ipc(status: &mut ServiceManager, reason: &str) -> Resu
                 );
                 return Ok(());
             }
+            Ok(Ok(_)) => anyhow!("Service version mismatch"),
             Ok(Err(error)) => error,
             Err(_) => anyhow!("IPC handshake timed out"),
         };
@@ -704,8 +698,7 @@ impl ServiceManager {
     pub async fn refresh(&mut self) -> Result<()> {
         let status = self.check_service_comprehensive().await;
         self.0 = status.clone();
-        logging_error!(Type::Service, self.handle_service_status(&status).await);
-        Ok(())
+        self.handle_service_status(&status).await
     }
 
     /// 综合服务状态检查（一次性完成所有检查）

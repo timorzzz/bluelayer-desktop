@@ -1,20 +1,23 @@
 import { useSyncExternalStore } from "react";
+import { selectNodeForGroup } from "tauri-plugin-mihomo-api";
 
 import {
 	bluelayerHttpText,
-	createProfile,
+	clearManagedSubscription,
 	decryptLocalData,
-	deleteProfile,
 	encryptLocalData,
-	getProfiles,
 	getMihomoProxies,
+	hasManagedSubscription,
+	loadManagedSubscription,
 	openBluelayerPanelWindow,
 	patchVergeConfig,
-	patchProfilesConfig,
-	patchProfile,
-	saveProfileFile,
 	writeBluelayerDiagnostic,
 } from "@/services/cmds";
+import {
+	restoreManagedChoices,
+	setSelectionScope,
+	sha256,
+} from "@/services/managed-selection";
 import { queryClient } from "@/services/query-client";
 import {
 	BluelayerOperationError,
@@ -36,7 +39,6 @@ export const BLUELAYER_FALLBACK_PANEL_URL =
 	"https://client.aerospacebiology.net";
 export const BLUELAYER_UPDATE_BASE_URL = "https://bluelayer.uk";
 export const BLUELAYER_PROFILE_NAME = "Bluelayer";
-const BLUELAYER_PROFILE_DESC = "bluelayer-managed-profile";
 const BLUELAYER_SESSION_KEY = "bluelayer_session_v1";
 const BLUELAYER_SESSION_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 const BLUELAYER_SUBSCRIPTION_CACHE_KEY = "bluelayer_subscription_cache_v1";
@@ -172,6 +174,21 @@ let panelResolvePromise: Promise<ResolvedPanel> | null = null;
 let subscriptionRefreshPromise: Promise<StoredSession> | null = null;
 let sessionGeneration = 0;
 let profileWork: Promise<unknown> = Promise.resolve();
+let cancelLoad: (() => void) | undefined;
+
+// Only one activation can hold the profile queue. Release it promptly on
+// logout; the queued native clear invalidates unfinished downloads before
+// a different account is allowed to activate.
+async function waitForActivation<T>(start: () => Promise<T>): Promise<T> {
+	const cancelled = new Promise<never>((_, reject) => {
+		cancelLoad = () => reject(new Error("会话已变更"));
+	});
+	try {
+		return await Promise.race([start(), cancelled]);
+	} finally {
+		cancelLoad = undefined;
+	}
+}
 
 function checkSession(generation: number) {
 	if (generation !== sessionGeneration) throw new Error("会话已变更");
@@ -246,7 +263,21 @@ async function saveStoredSession(session: StoredSession | null, generation: numb
 		localStorage.removeItem(BLUELAYER_SESSION_KEY);
 		return;
 	}
-	const encrypted = await encryptLocalData(JSON.stringify(session));
+	// A panel may append arbitrary node and provider data to its response.
+	// Persist only fields needed for account UI, expiry and automatic login.
+	// pc_sub is login-only on some panels and stays inside the encrypted session.
+	const { username, cookie, updateCookie, panelIndex, panelOrigin, createdAt, userInfo } = session;
+	const { noticeOnly, true_name, balance, class_expire, pc_sub, traffic } = userInfo;
+	const saved: StoredSession = {
+		username, cookie, updateCookie, panelIndex, panelOrigin, createdAt,
+		userInfo: {
+			noticeOnly, username: userInfo.username, true_name, balance,
+			class: userInfo.class, class_expire,
+			pc_sub: typeof pc_sub === "string" && !/[\r\n]/.test(pc_sub) ? pc_sub : undefined,
+			traffic: traffic && { total: traffic.total, used: traffic.used },
+		},
+	};
+	const encrypted = await encryptLocalData(JSON.stringify(saved));
 	checkSession(generation);
 	localStorage.setItem(BLUELAYER_SESSION_KEY, encrypted);
 }
@@ -280,12 +311,15 @@ function getManagedSubscriptionCache(): ManagedSubscriptionCache | null {
 		const raw = localStorage.getItem(BLUELAYER_SUBSCRIPTION_CACHE_KEY);
 		if (!raw) return null;
 		const cache = JSON.parse(raw) as ManagedSubscriptionCache;
-		if (!cache.subscriptionHash) {
+		if (typeof cache.subscriptionHash !== "string" || !/^[a-f0-9]{64}$/.test(cache.subscriptionHash) ||
+			!Number.isFinite(cache.fetchedAt) || cache.fetchedAt > Date.now() ||
+			typeof cache.baseUrl !== "string") {
 			localStorage.removeItem(BLUELAYER_SUBSCRIPTION_CACHE_KEY);
 			return null;
 		}
 		return cache;
 	} catch {
+		localStorage.removeItem(BLUELAYER_SUBSCRIPTION_CACHE_KEY);
 		return null;
 	}
 }
@@ -299,7 +333,16 @@ function saveManagedSubscriptionCache(cache: ManagedSubscriptionCache | null) {
 }
 
 function clearManagedSubscriptionCache() {
+	setSelectionScope(null);
 	saveManagedSubscriptionCache(null);
+}
+
+function removeLegacyRouteNames() {
+	// beta.5 wrote this key but never used it for restoring a selection.
+	for (let i = localStorage.length - 1; i >= 0; i--) {
+		const key = localStorage.key(i);
+		if (key?.startsWith("clash-verge-selected-proxy:")) localStorage.removeItem(key);
+	}
 }
 
 async function disableProxyForAuthReset() {
@@ -566,7 +609,12 @@ async function fetchFullConfig(
 	configCache.set(safeBase, data);
 	saveCachedRecord(BLUELAYER_FULL_CONFIG_CACHE_KEY, {
 		...(persistedCache || {}),
-		[safeBase]: data,
+		[safeBase]: {
+			login: data.login && { bgImg: data.login.bgImg, bgDesc: data.login.bgDesc },
+			nav: Array.isArray(data.nav)
+				? data.nav.filter(isObject).map(({ desc, color, link }) => ({ desc, color, link }))
+				: undefined,
+		},
 	});
 	return data;
 }
@@ -709,17 +757,18 @@ function resolveManagedSubscriptionUrl(
 	baseUrl: string,
 	subscriptionUrl: string,
 ) {
-	const safeBase = normalizeBaseUrl(baseUrl);
-	if (!subscriptionUrl) return subscriptionUrl;
-
 	try {
-		const source = new URL(subscriptionUrl, `${safeBase}/`);
-		const panel = new URL(safeBase);
+		if (typeof subscriptionUrl !== "string" || /[\r\n]/.test(subscriptionUrl)) throw new Error();
+		const panel = new URL(baseUrl);
+		const source = new URL(subscriptionUrl, normalizeBaseUrl(baseUrl) + "/");
+		if (panel.protocol !== "https:" || !["http:", "https:"].includes(source.protocol)) throw new Error();
 		source.protocol = panel.protocol;
-		source.host = panel.host;
+		source.hostname = panel.hostname;
+		source.port = panel.port;
+		source.username = source.password = source.hash = "";
 		return source.toString();
 	} catch {
-		return toAbsoluteUrl(safeBase, subscriptionUrl);
+		throw new BluelayerOperationError("订阅地址无效", "invalid_payload");
 	}
 }
 
@@ -735,72 +784,11 @@ function hasPackage(userInfo?: UserInfo | null) {
 	return ts > Date.now();
 }
 
-const noticeName = /提示线路|套餐.{0,6}(?:已过期|已到期)|订阅.{0,6}(?:已过期|已到期)/;
-class NoticeOnlySubscription extends Error {}
-
-async function fetchSubscriptionText(baseUrl: string, subscriptionUrl: string) {
-	const managedSubscriptionUrl = resolveManagedSubscriptionUrl(
-		baseUrl,
-		subscriptionUrl,
-	);
-	const cacheBustingUrl = `${managedSubscriptionUrl}${managedSubscriptionUrl.includes("?") ? "&" : "?"}t=${Date.now()}`;
-	const { text } = await httpText(cacheBustingUrl, {
-		headers: {
-			"Cache-Control": "no-cache",
-			Pragma: "no-cache",
-		},
-		timeout: 30000,
-	});
-
-	if (!/proxy-groups:|proxies:/i.test(text)) {
-		throw new BluelayerOperationError(
-			"\u8ba2\u9605\u5185\u5bb9\u4e0d\u5b8c\u6574",
-			"invalid_payload",
-		);
-	}
-
-	if (noticeName.test(text)) {
-		const { load } = await import("js-yaml");
-		const document = load(text) as { proxies?: { name?: string }[]; "proxy-providers"?: object };
-		if (document?.proxies?.length === 1 && !Object.keys(document["proxy-providers"] || {}).length &&
-			noticeName.test(document.proxies[0]?.name || "")) throw new NoticeOnlySubscription();
-	}
-	return text;
-}
-
-async function clearExtraManagedProfiles() {
-	const profiles = await getProfiles();
-	const managed = (profiles.items || []).filter(
-		(item) =>
-			item.desc === BLUELAYER_PROFILE_DESC ||
-			item.name === BLUELAYER_PROFILE_NAME,
-	);
-	if (managed.length <= 1) return;
-	for (const extra of managed.slice(1)) {
-		if (extra.uid) {
-			try {
-				await patchProfile(extra.uid, { chain: [] } as any);
-			} catch {}
-		}
-	}
-}
-
-function findManagedProfile(profiles: IProfilesConfig) {
-	const matches = profiles.items?.filter(item =>
-		item.desc === BLUELAYER_PROFILE_DESC || item.name === BLUELAYER_PROFILE_NAME);
-	return matches?.find(item => item.uid === profiles.current) ?? matches?.[0];
-}
-
-async function hashSubscription(url: string) {
-	const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
-	return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
-}
-
 async function matchingSubscriptionCache(baseUrl: string, subscriptionUrl: string) {
 	const cache = getManagedSubscriptionCache();
 	if (!cache || cache.baseUrl !== normalizeBaseUrl(baseUrl)) return null;
 	const url = resolveManagedSubscriptionUrl(baseUrl, subscriptionUrl);
-	return cache.subscriptionHash === await hashSubscription(url) ? cache : null;
+	return cache.subscriptionHash === await sha256(url) ? cache : null;
 }
 
 async function refreshRouteQueries() {
@@ -811,126 +799,47 @@ async function refreshRouteQueries() {
 	}));
 }
 
-async function restoreLocalRoutes(generation: number) {
-	const profiles = await getProfiles();
-	const uid = findManagedProfile(profiles)?.uid;
-	if (!uid) return false;
-	if (profiles.current === uid) {
-		const live = await waitForProxyReadiness(getMihomoProxies, { timeoutMs: 1200, intervalMs: 250 });
-		if (live.ready) {
-			checkSession(generation);
-			await refreshRouteQueries();
-			return true;
-		}
+async function restoreMemoryRoutes(generation: number, cache: ManagedSubscriptionCache) {
+	// Metadata alone cannot restore a subscription after the native process exits.
+	if (!await hasManagedSubscription()) {
+		checkSession(generation);
+		clearManagedSubscriptionCache();
+		return false;
 	}
+	const live = await waitForProxyReadiness(getMihomoProxies, { timeoutMs: 1200, intervalMs: 250 });
 	checkSession(generation);
-	await activateManagedProfile(uid);
+	if (!live.ready) return false;
+	setSelectionScope(cache.subscriptionHash);
 	await refreshRouteQueries();
 	return true;
 }
 
-async function clearManagedProfiles() {
-	const profiles = await getProfiles();
-	const managed = (profiles.items || []).filter(
-		(item) =>
-			item.desc === BLUELAYER_PROFILE_DESC ||
-			item.name === BLUELAYER_PROFILE_NAME,
-	);
-
-	for (const item of managed) {
-		if (!item.uid) continue;
-		try {
-			await deleteProfile(item.uid);
-		} catch {
-			// continue deleting remaining managed profiles
-		}
-	}
-
+async function clearManagedRoutes() {
 	clearManagedSubscriptionCache();
-
-	await Promise.all([
-		queryClient.invalidateQueries({ queryKey: ["getProfiles"] }),
-		queryClient.invalidateQueries({ queryKey: ["getProxies"] }),
-		queryClient.invalidateQueries({ queryKey: ["getClashConfig"] }),
-	]);
+	try {
+		await clearManagedSubscription();
+	} finally {
+		// Do not expose the previous account while an IPC refetch is pending.
+		await Promise.all([
+			"getProfiles", "getProxies", "getClashConfig", "getRules",
+			"getProxyProviders", "getRuleProviders", "getRuntimeConfig",
+		].map(key => queryClient.resetQueries({ queryKey: [key] })));
+	}
 }
 
-async function ensureManagedProfile(baseUrl: string, subscriptionUrl: string) {
-	const text = await diagnoseStage("subscription_download", () =>
-		fetchSubscriptionText(baseUrl, subscriptionUrl),
-	);
-	const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
-	const normalizedSubscriptionUrl = resolveManagedSubscriptionUrl(
-		baseUrl,
-		subscriptionUrl,
-	);
-
-	const profileUid = await diagnoseStage("profile_save", async () => {
-		const profiles = await getProfiles();
-		let managed = findManagedProfile(profiles);
-
-		if (managed?.uid) {
-			await saveProfileFile(managed.uid, text);
-			await patchProfile(managed.uid, {
-				name: BLUELAYER_PROFILE_NAME,
-				desc: BLUELAYER_PROFILE_DESC,
-				url: "",
-				home: "",
-			} as any);
-		} else {
-			await createProfile(
-				{
-					type: "local",
-					name: BLUELAYER_PROFILE_NAME,
-					desc: BLUELAYER_PROFILE_DESC,
-					option: {
-						with_proxy: false,
-						self_proxy: false,
-						allow_auto_update: false,
-					},
-				} as any,
-				text,
-			);
-		}
-
-		const profilesAfterCreate = await getProfiles();
-		managed = findManagedProfile(profilesAfterCreate);
-
-		if (!managed?.uid) {
-			throw new BluelayerOperationError(
-				"\u521b\u5efa Bluelayer \u8ba2\u9605\u5931\u8d25",
-				"profile_missing",
-			);
-		}
-
-		await clearExtraManagedProfiles();
-		return managed.uid;
-	});
-
-	await activateManagedProfile(profileUid);
-	await refreshRouteQueries();
-
-	saveManagedSubscriptionCache({
-		fetchedAt: Date.now(),
-		baseUrl: normalizedBaseUrl,
-		subscriptionHash: await hashSubscription(normalizedSubscriptionUrl),
-	});
-
-	return profileUid;
-}
-async function activateManagedProfile(profileUid: string) {
-	await diagnoseStage("profile_activate", async () => {
-		const accepted = await patchProfilesConfig(
-			{ current: profileUid } as any,
-			true,
-		);
-		if (!accepted)
-			throw new BluelayerOperationError(
-				"\u8ba2\u9605\u914d\u7f6e\u672a\u80fd\u6fc0\u6d3b\uff0c\u8bf7\u67e5\u770b\u65e5\u5fd7\u540e\u91cd\u8bd5",
-				"activation_rejected",
-			);
-	});
-	const readiness = await waitForProxyReadiness(getMihomoProxies);
+async function loadRoutes(generation: number, baseUrl: string, subscriptionUrl: string) {
+	const url = resolveManagedSubscriptionUrl(baseUrl, subscriptionUrl);
+	const subscriptionHash = await sha256(url);
+	checkSession(generation);
+	const status = await waitForActivation(() => diagnoseStage("subscription_download", () =>
+		loadManagedSubscription(url + (url.includes("?") ? "&" : "?") + "t=" + Date.now()),
+	));
+	checkSession(generation);
+	if (status === "notice") return status;
+	if (status !== "ready") {
+		throw new BluelayerOperationError("订阅加载失败，请重试", "activation_rejected");
+	}
+	const readiness = await waitForActivation(() => waitForProxyReadiness(getMihomoProxies));
 	if (!readiness.ready) {
 		await reportDiagnostic({
 			stage: "core_ready",
@@ -943,8 +852,8 @@ async function activateManagedProfile(profileUid: string) {
 		});
 		throw new BluelayerOperationError(
 			readiness.reason === "empty_proxies"
-				? "\u8ba2\u9605\u5df2\u4fdd\u5b58\uff0c\u4f46\u5185\u6838\u5c1a\u672a\u52a0\u8f7d\u51fa\u53ef\u7528\u7ebf\u8def\uff0c\u8bf7\u67e5\u770b\u65e5\u5fd7\u540e\u91cd\u8bd5\u3002"
-				: "\u8ba2\u9605\u5df2\u4fdd\u5b58\uff0c\u4f46\u6682\u65f6\u65e0\u6cd5\u8bfb\u53d6\u5185\u6838\u7ebf\u8def\uff0c\u8bf7\u67e5\u770b\u65e5\u5fd7\u540e\u91cd\u8bd5\u3002",
+				? "内核尚未加载出可用线路，请稍后重试。"
+				: "暂时无法读取内核线路，请稍后重试。",
 			readiness.reason ?? "unknown",
 		);
 	}
@@ -958,63 +867,58 @@ async function activateManagedProfile(profileUid: string) {
 			nodeCount: readiness.nodeCount,
 		});
 
+	checkSession(generation);
+	setSelectionScope(subscriptionHash);
+	await restoreManagedChoices(getMihomoProxies, selectNodeForGroup).catch(() => {});
+	checkSession(generation);
+	await refreshRouteQueries();
+	checkSession(generation);
+	saveManagedSubscriptionCache({ fetchedAt: Date.now(), baseUrl: normalizeBaseUrl(baseUrl), subscriptionHash });
+	return status;
 }
 
-async function ensureManagedProfileWithRetry(
-	baseUrl: string,
-	subscriptionUrl: string,
-) {
-	let lastError: unknown = null;
-	for (let attempt = 0; attempt < 2; attempt += 1) {
+async function loadRoutesWithRetry(generation: number, baseUrl: string, subscriptionUrl: string) {
+	for (let attempt = 1; ; attempt++) {
+		checkSession(generation);
 		try {
-			return await ensureManagedProfile(baseUrl, subscriptionUrl);
+			return await loadRoutes(generation, baseUrl, subscriptionUrl);
 		} catch (error) {
-			if (error instanceof NoticeOnlySubscription) throw error;
-			lastError = error;
+			checkSession(generation);
+			const reason = classifyBluelayerError(error);
 			await reportDiagnostic({
-				stage: "subscription_sync",
-				event: attempt < 1 ? "retry" : "failed",
-				reason: classifyBluelayerError(error),
-				attempt: attempt + 1,
+				stage: "subscription_sync", event: attempt === 1 ? "retry" : "failed", reason, attempt,
 			});
-			if (attempt < 1) {
-				await new Promise((resolve) => setTimeout(resolve, 800));
+			if (attempt >= 2) {
+				// Never forward an IPC exception (which could contain a URL) to the UI.
+				throw error instanceof BluelayerOperationError
+					? error : new BluelayerOperationError("订阅同步失败，请稍后重试", reason);
 			}
+			await new Promise(resolve => setTimeout(resolve, 800));
 		}
 	}
-	throw lastError instanceof Error
-		? lastError
-		: new Error(
-				"\u8ba2\u9605\u540c\u6b65\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5",
-			);
 }
 
 async function syncPackage(generation: number, baseUrl: string, user: UserInfo, force: boolean) {
 	await withProfiles(generation, async () => {
-		if (!hasPackage(user) || !user.pc_sub) {
-			await clearManagedProfiles();
-			await disableProxyForAuthReset();
-			return;
-		}
-		if (!force) {
-			const cache = await matchingSubscriptionCache(baseUrl, user.pc_sub);
-			if (cache && Date.now() - cache.fetchedAt < BLUELAYER_SUBSCRIPTION_CACHE_TTL) {
-				try {
-					if (await restoreLocalRoutes(generation)) return;
-				} catch (error) {
-					checkSession(generation);
-					await reportDiagnostic({ stage: "subscription_sync", event: "retry", reason: classifyBluelayerError(error) });
+		if (hasPackage(user) && user.pc_sub) {
+			if (!force) {
+				const cache = await matchingSubscriptionCache(baseUrl, user.pc_sub);
+				if (cache && Date.now() - cache.fetchedAt < BLUELAYER_SUBSCRIPTION_CACHE_TTL) {
+					try {
+						if (await restoreMemoryRoutes(generation, cache)) return;
+					} catch (error) {
+						checkSession(generation);
+						await reportDiagnostic({
+							stage: "subscription_sync", event: "retry", reason: classifyBluelayerError(error),
+						});
+					}
 				}
 			}
-		}
-		checkSession(generation);
-		try { await ensureManagedProfileWithRetry(baseUrl, user.pc_sub); }
-		catch (error) {
-			if (!(error instanceof NoticeOnlySubscription)) throw error;
+			if (await loadRoutesWithRetry(generation, baseUrl, user.pc_sub) === "ready") return;
 			user.noticeOnly = true;
-			await clearManagedProfiles();
-			await disableProxyForAuthReset();
 		}
+		await disableProxyForAuthReset();
+		await clearManagedRoutes();
 	});
 }
 
@@ -1043,14 +947,16 @@ async function buildRuntimeState(session: StoredSession) {
 
 function clearLocalAccount() {
 	const generation = ++sessionGeneration;
+	cancelLoad?.();
 	bootstrapPromise = null;
 	subscriptionRefreshPromise = null;
 	localStorage.removeItem(BLUELAYER_SESSION_KEY);
+	clearManagedSubscriptionCache();
 	resetState();
 	setState({ ready: true, checking: true });
 	const cleanup = queueProfiles(async () => {
 		await disableProxyForAuthReset();
-		await clearManagedProfiles().catch(() => {});
+		await clearManagedRoutes().catch(() => {});
 	});
 	return { generation, cleanup };
 }
@@ -1070,10 +976,19 @@ export async function bootstrapBluelayer() {
 		let checkedAccount = false;
 		try {
 			setState({ checking: true });
+			removeLegacyRouteNames();
 			getManagedSubscriptionCache(); // Discard legacy plaintext subscription addresses.
 			stored = await readStoredSession();
 			checkSession(generation);
 			if (!stored) {
+				clearManagedSubscriptionCache();
+				if (await hasManagedSubscription()) {
+					await resetAccount(generation);
+					return;
+				}
+				// An old webview may have started a download before closing.
+				await withProfiles(generation, clearManagedSubscription);
+				checkSession(generation);
 				setState({ ready: true, checking: false });
 				return;
 			}
@@ -1103,10 +1018,18 @@ export async function bootstrapBluelayer() {
 				await resetAccount(generation);
 				return;
 			}
-			if (!checkedAccount && stored?.cookie && stored.panelOrigin && hasPackage(stored.userInfo) &&
-				stored.userInfo.pc_sub && Date.now() - stored.createdAt < BLUELAYER_SESSION_MAX_AGE &&
-				await matchingSubscriptionCache(stored.panelOrigin, stored.userInfo.pc_sub)) {
-				await withProfiles(generation, () => restoreLocalRoutes(generation)).catch(() => {});
+			if (!checkedAccount && stored?.cookie && stored.panelOrigin &&
+				Date.now() - stored.createdAt < BLUELAYER_SESSION_MAX_AGE) {
+				await withProfiles(generation, async () => {
+					if (!stored?.panelOrigin) return;
+					if (!hasPackage(stored.userInfo) || !stored.userInfo.pc_sub) {
+						await disableProxyForAuthReset();
+						await clearManagedRoutes();
+						return;
+					}
+					const cache = await matchingSubscriptionCache(stored.panelOrigin, stored.userInfo.pc_sub);
+					if (cache) await restoreMemoryRoutes(generation, cache);
+				}).catch(() => {});
 			}
 			if (generation !== sessionGeneration) return;
 			setState({ ready: true, checking: false, authenticated: Boolean(stored), session: stored,
@@ -1119,11 +1042,17 @@ export async function bootstrapBluelayer() {
 }
 
 export async function loginBluelayer(username: string, password: string) {
+	// A direct account change must drain the previous activation even if its
+	// response arrives after the new login has begun.
+	const previous = state.session && state.session.username !== username
+		? clearLocalAccount().cleanup : null;
 	const generation = ++sessionGeneration;
 	bootstrapPromise = null;
 	subscriptionRefreshPromise = null;
 	setState({ checking: true, panel: null });
 	try {
+		if (previous) await previous;
+		checkSession(generation);
 		const connection = state.connection;
 		if (
 			connection.status !== "ready" ||
@@ -1137,6 +1066,7 @@ export async function loginBluelayer(username: string, password: string) {
 			fetchConfigSegment<NavItemConfig[]>(baseUrl, "nav").catch(() => null),
 		]);
 
+		checkSession(generation);
 		const result = await v1Post(baseUrl, "/v1/login", {
 			username,
 			password,
@@ -1164,6 +1094,7 @@ export async function loginBluelayer(username: string, password: string) {
 			);
 		}
 
+		checkSession(generation);
 		const updateLogin = await v1Post(BLUELAYER_UPDATE_BASE_URL, "/v1/login", {
 			username,
 			password,
@@ -1245,8 +1176,10 @@ export function startSubscriptionMaintenance() {
 		if (stopped || !current) return;
 		const cached = getManagedSubscriptionCache();
 		const accountDeadline = current.createdAt + BLUELAYER_SESSION_MAX_AGE;
-		const next = Math.min(accountDeadline, Math.max(retryAt,
-			(cached?.fetchedAt || current.createdAt) + BLUELAYER_SUBSCRIPTION_CACHE_TTL));
+		const needsRoutes = !cached && hasPackage(current.userInfo) && current.userInfo.pc_sub;
+		const refreshAt = needsRoutes ? Date.now() + 5 * 60000
+			: (cached?.fetchedAt || current.createdAt) + BLUELAYER_SUBSCRIPTION_CACHE_TTL;
+		const next = Math.min(accountDeadline, Math.max(retryAt, refreshAt));
 		timer = window.setTimeout(async () => {
 			if (stopped) return;
 			try {
@@ -1272,15 +1205,22 @@ export function startSubscriptionMaintenance() {
 			recovering = true;
 			try {
 				const cache = await matchingSubscriptionCache(current.panelOrigin, current.userInfo.pc_sub);
-				if (!cache || Date.now() - cache.fetchedAt >= BLUELAYER_SUBSCRIPTION_CACHE_TTL) return;
-				const restored = await withProfiles(generation, () => restoreLocalRoutes(generation));
-				if (!restored) throw new Error("未找到本地线路配置");
+				// Expired metadata is handled by the daily timer. A cold offline launch
+				// has no in-memory body and must retry on reconnect even within 24 h.
+				if (cache && Date.now() - cache.fetchedAt >= BLUELAYER_SUBSCRIPTION_CACHE_TTL) return;
+				if (!cache || !await withProfiles(generation, () => restoreMemoryRoutes(generation, cache))) {
+					throw new Error("内存线路尚未就绪");
+				}
 			} catch {
 				if (!stopped && generation === sessionGeneration) {
-					await refreshBluelayerSubscription().catch(() => {
+					try {
+						await refreshBluelayerSubscription();
+						retryAt = 0;
+					} catch {
 						if (generation === sessionGeneration)
 							setState({ restoreWarning: "线路恢复失败，请点击线路旁的刷新按钮重试。" });
-					});
+					}
+					if (generation === sessionGeneration) schedule();
 				}
 			} finally { recovering = false; }
 		}, 200);

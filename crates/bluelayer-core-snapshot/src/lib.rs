@@ -1,5 +1,5 @@
-use http_body_util::{BodyExt as _, Empty};
-use hyper::{Request, body::Bytes, client::conn::http1};
+use http_body_util::{BodyExt as _, Full};
+use hyper::{Method, Request, StatusCode, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{fmt, io, time::Duration};
@@ -71,22 +71,61 @@ pub async fn read_snapshot_at(socket: &str, kind: CoreSnapshotKind) -> Result<Va
 
 async fn read_with_timeout(socket: &str, kind: CoreSnapshotKind, timeout: Duration) -> Result<Value, SnapshotError> {
     tokio::time::timeout(timeout, async {
-        #[cfg(windows)]
-        let stream = tokio::net::windows::named_pipe::ClientOptions::new()
-            .open(socket)
-            .map_err(SnapshotError::from_io)?;
-        #[cfg(unix)]
-        let stream = tokio::net::UnixStream::connect(socket)
-            .await
-            .map_err(SnapshotError::from_io)?;
-        let value = read_json(stream, kind.path()).await?;
+        let request = ipc_request(kind.path())
+            .body(Full::default())
+            .map_err(|_| SnapshotError::Http)?;
+        let bytes = exchange(connect(socket).await?, request).await?;
+        let value = serde_json::from_slice(&bytes).map_err(|_| SnapshotError::InvalidJson)?;
         normalize_snapshot(value, kind)
     })
     .await
     .map_err(|_| SnapshotError::Timeout)?
 }
 
-async fn read_json<S>(stream: S, path: &'static str) -> Result<Value, SnapshotError>
+/// Reload via the same local pipe/socket as snapshots. Never send a path or an
+/// empty payload: Mihomo interprets either as a request to read a config file.
+pub async fn reload_config_at(socket: &str, yaml: &str) -> Result<(), SnapshotError> {
+    let request = reload_request(yaml)?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        exchange(connect(socket).await?, request).await.map(|_| ())
+    })
+    .await
+    .map_err(|_| SnapshotError::Timeout)?
+}
+
+fn ipc_request(path: &'static str) -> hyper::http::request::Builder {
+    Request::builder()
+        .uri(path)
+        .header("Host", "localhost")
+        .header("Connection", "close")
+}
+
+fn reload_request(yaml: &str) -> Result<Request<Full<Bytes>>, SnapshotError> {
+    #[derive(serde::Serialize)]
+    struct Reload<'a> {
+        payload: &'a str,
+    }
+
+    if yaml.trim().is_empty() {
+        return Err(SnapshotError::InvalidShape);
+    }
+    let body = serde_json::to_vec(&Reload { payload: yaml }).map_err(|_| SnapshotError::InvalidJson)?;
+    ipc_request("/configs?force=true")
+        .method(Method::PUT)
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|_| SnapshotError::Http)
+}
+
+async fn connect(socket: &str) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static, SnapshotError> {
+    #[cfg(windows)]
+    let stream = tokio::net::windows::named_pipe::ClientOptions::new().open(socket);
+    #[cfg(unix)]
+    let stream = tokio::net::UnixStream::connect(socket).await;
+    stream.map_err(SnapshotError::from_io)
+}
+
+async fn exchange<S>(stream: S, request: Request<Full<Bytes>>) -> Result<Bytes, SnapshotError>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -95,16 +134,18 @@ where
         .map_err(|_| SnapshotError::Connection)?;
     let driver = tokio::spawn(connection);
     scopeguard::defer! { driver.abort(); }
-    let request = Request::builder()
-        .uri(path)
-        .header("Host", "localhost")
-        .header("Connection", "close")
-        .body(Empty::<Bytes>::new())
-        .map_err(|_| SnapshotError::Http)?;
+    let reload = request.method() == Method::PUT;
     let response = sender
         .send_request(request)
         .await
         .map_err(|_| SnapshotError::Connection)?;
+    if reload {
+        // HTTP 204 is Mihomo's acknowledgement. Error bodies may echo credentials.
+        return match response.status() {
+            StatusCode::NO_CONTENT => Ok(Bytes::new()),
+            _ => Err(SnapshotError::Http),
+        };
+    }
     if !response.status().is_success() {
         return Err(SnapshotError::Http);
     }
@@ -114,7 +155,7 @@ where
         .await
         .map_err(|_| SnapshotError::Connection)?
         .to_bytes();
-    serde_json::from_slice(&bytes).map_err(|_| SnapshotError::InvalidJson)
+    Ok(bytes)
 }
 
 fn normalize_proxy(value: &mut Value, fallback_name: Option<&str>) -> Result<(), SnapshotError> {

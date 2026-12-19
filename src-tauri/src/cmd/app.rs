@@ -30,6 +30,34 @@ pub struct BluelayerHttpResponse {
     text: StdString,
 }
 
+// Use the same network policy as login without returning the subscription to the webview.
+pub(super) async fn fetch_managed_yaml(url: StdString) -> CmdResult<StdString> {
+    let parsed = reqwest::Url::parse(&url).map_err(|_| String::from("invalid subscription URL"))?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("invalid subscription URL".into());
+    }
+    let response = bluelayer_http_text(BluelayerHttpRequest {
+        url,
+        method: None,
+        headers: Some(HashMap::from([
+            ("Cache-Control".into(), "no-cache".into()),
+            ("Pragma".into(), "no-cache".into()),
+        ])),
+        body: None,
+        timeout: Some(30_000),
+        proxy_strategy: None,
+    })
+    .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("HTTP {}", response.status).into());
+    }
+    Ok(response.text)
+}
+
 #[tauri::command]
 pub async fn bluelayer_http_text(request: BluelayerHttpRequest) -> CmdResult<BluelayerHttpResponse> {
     let timeout_ms = request.timeout.unwrap_or(12_000).clamp(1_000, 120_000);

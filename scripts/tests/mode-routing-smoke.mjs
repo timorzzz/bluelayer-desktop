@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -108,25 +108,23 @@ try {
 	await new Promise((done) => reservation.close(done));
 	for (const restart of [false, true]) {
 		// Generated synthetic config only; never load or modify the user's profile.
-		const config = join(directory, "fixture.yaml");
-		await writeFile(
-			config,
-			`mixed-port: ${mixedPort}\nbind-address: 127.0.0.1\nmode: ${restart ? "global" : "rule"}\nlog-level: warning\nipv6: false\ndns: {enable: false}\nprofile: {store-selected: true}\nproxies:\n  - {name: test-node, type: socks5, server: 127.0.0.1, port: ${socksPort}}\nproxy-groups:\n  - {name: test-group, type: select, proxies: [test-node, DIRECT]}\nrules: ["MATCH,test-group"]\n`,
-		);
+		const config = `mixed-port: ${mixedPort}\nbind-address: 127.0.0.1\nmode: ${restart ? "global" : "rule"}\nlog-level: warning\nipv6: false\ndns: {enable: false}\nprofile: {store-selected: true}\nproxies:\n  - {name: test-node, type: socks5, server: 127.0.0.1, port: ${socksPort}}\nproxy-groups:\n  - {name: test-group, type: select, proxies: [test-node, DIRECT]}\nrules: ["MATCH,test-group"]\n`;
 		core = spawn(
 			binary,
 			[
 				"-d",
 				directory,
 				"-f",
-				config,
+				"-",
 				windows ? "-ext-ctl-pipe" : "-ext-ctl-unix",
 				socket,
 			],
-			{ cwd: root, windowsHide: true, stdio: "ignore" },
+			{ cwd: root, windowsHide: true, stdio: ["pipe", "ignore", "ignore"] },
 		);
 		coreClosed = new Promise((done) => core.once("close", done));
 		core.on("error", () => {});
+		core.stdin.on("error", () => {});
+		core.stdin.end(config);
 		let ready = false;
 		for (let attempt = 0; attempt < 200; attempt++) {
 			try {

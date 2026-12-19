@@ -1,4 +1,5 @@
 mod config;
+pub(super) mod input;
 mod lifecycle;
 mod state;
 
@@ -6,8 +7,8 @@ use anyhow::Result;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use clash_verge_logger::AsyncLogger;
 use once_cell::sync::Lazy;
+use state::Sidecar;
 use std::{fmt, sync::Arc, time::Instant};
-use tauri_plugin_shell::process::CommandChild;
 
 use crate::singleton;
 
@@ -33,13 +34,14 @@ impl fmt::Display for RunningMode {
 #[derive(Debug)]
 pub struct CoreManager {
     state: ArcSwap<State>,
+    lifecycle: tokio::sync::Mutex<()>,
     last_update: ArcSwapOption<Instant>,
 }
 
 #[derive(Debug)]
 struct State {
     running_mode: ArcSwap<RunningMode>,
-    child_sidecar: ArcSwapOption<CommandChild>,
+    child_sidecar: ArcSwapOption<Sidecar>,
 }
 
 impl Default for State {
@@ -55,6 +57,7 @@ impl Default for CoreManager {
     fn default() -> Self {
         Self {
             state: ArcSwap::new(Arc::new(State::default())),
+            lifecycle: tokio::sync::Mutex::new(()),
             last_update: ArcSwapOption::new(None),
         }
     }
@@ -69,7 +72,7 @@ impl CoreManager {
         Arc::clone(&self.state.load().running_mode.load())
     }
 
-    pub fn take_child_sidecar(&self) -> Option<CommandChild> {
+    fn take_child_sidecar(&self) -> Option<Sidecar> {
         self.state
             .load()
             .child_sidecar
@@ -86,7 +89,7 @@ impl CoreManager {
         state.running_mode.store(Arc::new(mode));
     }
 
-    pub fn set_running_child_sidecar(&self, child: CommandChild) {
+    fn set_running_child_sidecar(&self, child: Sidecar) {
         let state = self.state.load();
         state.child_sidecar.store(Some(Arc::new(child)));
     }

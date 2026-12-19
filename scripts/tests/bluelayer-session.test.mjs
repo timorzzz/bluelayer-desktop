@@ -18,7 +18,13 @@ const code = ts.transpileModule(serviceSrc, {
 		target: ts.ScriptTarget.ES2022,
 	},
 }).outputText;
+const selectionCode = ts.transpileModule(
+	readFileSync(new URL("../../src/services/managed-selection.ts", import.meta.url), "utf8"),
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+).outputText;
 const key = "bluelayer_session_v1";
+const syncKey = "bluelayer_subscription_cache_v1";
+const day = 24 * 60 * 60 * 1000;
 const user = {
 	class: 1,
 	class_expire: "2099-12-31 23:59:59",
@@ -35,23 +41,23 @@ const existing = {
 };
 const ok = (v) => ({ status: 200, headers: [], text: JSON.stringify(v) });
 const gate = () => Promise.withResolvers();
-function boot(stored) {
-	const map = new Map([
+function boot(stored, storage, native = { active: false }) {
+	const map = storage ?? new Map([
 		[
 			"bluelayer_login_config_cache_v1",
 			JSON.stringify({ value: { panels: [panel] }, savedAt: Date.now() }),
 		],
 	]);
 	if (stored) map.set(key, JSON.stringify(stored));
-	let profiles = [],
-		resets = 0,
-		fetches = 0,
-		activated = 0,
-		lastSaved = "", currentUid;
+	let resets = 0, fetches = 0, activated = 0, clears = 0, probes = 0;
 	const options = {
 		onInfo: () => ok({ code: 200, data: user }),
+		onLogin: () => user,
 		nav: { login: {}, nav: [] },
-		yaml: "proxies: []",
+		loaded: [],
+		diagnostics: [],
+		selections: [],
+		resetQueries: [],
 		windowArgs: [],
 		windowCount: 0,
 		queries: [],
@@ -68,63 +74,85 @@ function boot(stored) {
 			if (path === "/v1/config") return ok(options.nav);
 			if (path === "/v1/login")
 				return {
-					...ok({ code: 200, data: user }),
+					...ok({ code: 200, data: options.onLogin() }),
 					headers: [["Set-Cookie", "session=test; Path=/"]],
 				};
 			if (path === "/v1/userinfo") return options.onInfo();
 			if (path === "/v1/logout") return ok({ code: 200 });
-			if (path === "/subscription/test") {
-				fetches++;
-				return { ...ok({}), text: options.yaml };
-			}
 			throw new Error("unexpected fixture request");
 		},
-		async patchVergeConfig() {
+		async patchVergeConfig(config) {
+			assert.equal(config.enable_tun_mode, false);
+			assert.equal(config.enable_system_proxy, false);
 			resets++;
 		},
-		async getProfiles() {
-			return { items: profiles, current: currentUid };
+		async hasManagedSubscription() {
+			probes++;
+			await options.onProbe?.();
+			return native.active;
 		},
-		async createProfile(meta, content) {
-			profiles.push({ ...meta, uid: "fixture-profile" });
-			lastSaved = content;
+		async clearManagedSubscription() {
+			native.request = null;
+			native.active = false;
+			clears++;
 		},
-		async deleteProfile(uid) {
-			profiles = profiles.filter((p) => p.uid !== uid);
-		},
-		async saveProfileFile(_, text) {
-			if (options.rejectSave) throw new Error("rolled back");
-			lastSaved = text;
-		},
-		async patchProfile() {},
-		async patchProfilesConfig({ current }) {
-			activated++;
-			if (options.rejectLocalOnce) { options.rejectLocalOnce = false; return false; }
+		async loadManagedSubscription(url) {
+			const request = native.request = Symbol();
+			options.loaded.push(url);
+			fetches++;
+			if (options.rejectLoad) throw new Error("native rejected " + url);
+			if (options.notice) return "notice";
 			if (options.onActivate) await options.onActivate();
-			currentUid = current;
-			return true;
+			if (native.request !== request) throw new Error("cancelled");
+			native.active = true;
+			activated++;
+			return "ready";
 		},
 		async getMihomoProxies() {
 			if (options.onProxies) return options.onProxies();
 			return { proxies: { fixture: { type: "Socks5" } } };
 		},
-		async writeBluelayerDiagnostic() {},
+		async writeBluelayerDiagnostic(record) { options.diagnostics.push(record); },
 		async openBluelayerPanelWindow(...args) {
 			options.windowCount++;
 			options.windowArgs = args;
 			await options.onOpen?.();
 		},
 	};
+	const localStorage = {
+		getItem: (k) => map.get(k) ?? null,
+		setItem: (k, v) => map.set(k, v),
+		removeItem: (k) => map.delete(k),
+		get length() { return map.size; },
+		key: (index) => [...map.keys()][index],
+	};
+	const selection = {};
+	runInNewContext(selectionCode, { exports: selection, localStorage, crypto, TextEncoder, JSON });
 	const mods = {
-		"js-yaml": require("js-yaml"),
+		"@/services/managed-selection": selection,
+		"tauri-plugin-mihomo-api": {
+			selectNodeForGroup: async (group, node) => options.selections.push([group, node]),
+		},
 		react: {},
 		"@/services/cmds": cmds,
 		"@/services/query-client": {
-			queryClient: { cancelQueries: async () => {}, invalidateQueries: async ({ queryKey }) => options.queries.push(queryKey[0]) },
+			queryClient: {
+				cancelQueries: async () => {},
+				invalidateQueries: async ({ queryKey }) => options.queries.push(queryKey[0]),
+				resetQueries: async ({ queryKey }) => options.resetQueries.push(queryKey[0]),
+			},
 		},
 		"@/utils/bluelayer-diagnostics": diagnostic,
 		"@/utils/bluelayer-payload": { parseV1Payload },
 		"@root/package.json": { version: "1.0.6" },
+	};
+	const events = new Map(), timers = new Map();
+	let timerId = 0;
+	const window = {
+		addEventListener: (event, callback) => events.set(event, callback),
+		removeEventListener: (event) => events.delete(event),
+		setTimeout(callback, ms) { timers.set(++timerId, { callback, ms }); return timerId; },
+		clearTimeout: (id) => timers.delete(id),
 	};
 	const mod = { exports: {} };
 	runInNewContext(code, {
@@ -134,11 +162,9 @@ function boot(stored) {
 			assert(name in mods);
 			return mods[name];
 		},
-		localStorage: {
-			getItem: (k) => map.get(k) ?? null,
-			setItem: (k, v) => map.set(k, v),
-			removeItem: (k) => map.delete(k),
-		},
+		localStorage,
+		window,
+		document: { ...window, visibilityState: "visible" },
 		Error,
 		SyntaxError,
 		AggregateError,
@@ -158,16 +184,8 @@ function boot(stored) {
 	});
 	return {
 		svc: mod.exports,
-		setCurrent(uid) { currentUid = uid; },
-		map,
-		options,
-		stats: () => ({
-			fetches,
-			activated,
-			resets,
-			profiles: profiles.length,
-			lastSaved,
-		}),
+		native, selection, events, timers, map, options,
+		stats: () => ({ fetches, activated, resets, clears, probes, active: native.active }),
 	};
 }
 
@@ -226,7 +244,7 @@ for (const switchAccount of [false, true])
 				x.svc.getBluelayerState().session?.username,
 				switchAccount ? "account-B" : undefined,
 			);
-			assert.equal(x.stats().profiles, switchAccount ? 1 : 0);
+			assert.equal(x.stats().active, switchAccount);
 		},
 	);
 test("missing nav opens the same-site fallback and external navigation receives no panel cookie", async () => {
@@ -332,23 +350,23 @@ test("SQL and ISO dates both expire and malformed dates do not admit a paid sess
 });
 test("notice-only subscription closes the package gate without creating a profile", async () => {
 	const x = boot();
-	x.options.yaml = "proxies: [{name: 提示线路, type: ss}]";
+	x.options.notice = true;
 	const session = await x.svc.loginBluelayer("fixture", "fake");
 	assert.ok(!x.svc.canUseBluelayer(session));
-	assert.equal(x.stats().profiles, 0);
+	assert.equal(x.stats().active, false);
 	assert.equal(x.stats().fetches, 1);
 });
-test("rejected profile update does not reactivate or advance last successful sync", async () => {
+test("rejected native update does not reactivate or advance last successful sync", async () => {
 	const x = boot();
 	await x.svc.loginBluelayer("fixture", "fake");
 	const previous = x.map.get("bluelayer_subscription_cache_v1");
-	x.options.rejectSave = true;
+	x.options.rejectLoad = true;
 	await assert.rejects(x.svc.refreshBluelayerSubscription());
 	assert.equal(x.stats().activated, 1);
 	assert.equal(x.map.get("bluelayer_subscription_cache_v1"), previous);
 });
 
-test("logout drains in-flight native activation before removing the managed profile", async () => {
+test("logout drains in-flight native activation before clearing the native subscription", async () => {
 	const x = boot();
 	await x.svc.loginBluelayer("fixture", "fake");
 	const started = gate(),
@@ -363,11 +381,11 @@ test("logout drains in-flight native activation before removing the managed prof
 	assert.equal(x.map.has(key), false);
 	finish.resolve();
 	await Promise.all([logout, assert.rejects(refresh)]);
-	assert.equal(x.stats().profiles, 0);
+	assert.equal(x.stats().active, false);
 	assert.equal(x.map.has("bluelayer_subscription_cache_v1"), false);
 	assert.equal(x.svc.getBluelayerState().authenticated, false);
 });
-test("server failure during manual refresh keeps the authenticated account and last good profile", async () => {
+test("server failure during manual refresh keeps the authenticated account and last good memory subscription", async () => {
 	const x = boot();
 	await x.svc.loginBluelayer("fixture", "fake");
 	const oldCache = x.map.get("bluelayer_subscription_cache_v1");
@@ -375,7 +393,7 @@ test("server failure during manual refresh keeps the authenticated account and l
 	await assert.rejects(x.svc.refreshBluelayerSubscription());
 	assert.equal(x.svc.getBluelayerState().authenticated, true);
 	assert.equal(x.stats().resets, 0);
-	assert.equal(x.stats().profiles, 1);
+	assert.equal(x.stats().active, true);
 	assert.equal(x.map.get("bluelayer_subscription_cache_v1"), oldCache);
 });
 
@@ -391,36 +409,63 @@ test("healthy cached restore refreshes visible routes without downloading or res
 	assert.ok(x.options.queries.includes("getProxies"));
 });
 
-test("cold start with a default core restores the saved profile locally", async () => {
+test("cold launch re-downloads even within 24h and with other healthy proxies", async () => {
+	const first = boot();
+	await first.svc.loginBluelayer("fixture", "fake");
+	const cold = boot(null, first.map);
+	await cold.svc.bootstrapBluelayer();
+	assert.equal(cold.stats().probes, 1);
+	assert.equal(cold.stats().fetches, 1);
+	assert.equal(cold.stats().activated, 1);
+	assert.equal(cold.svc.getBluelayerState().restoreWarning, undefined);
+});
+
+test("a warm webview with a live managed core does not need to re-download", async () => {
+	const first = boot();
+	await first.svc.loginBluelayer("fixture", "fake");
+	const before = first.map.get(syncKey);
+	const warm = boot(null, first.map, first.native);
+	await warm.svc.bootstrapBluelayer();
+	assert.equal(warm.stats().probes, 1);
+	assert.equal(warm.stats().fetches, 0);
+	assert.equal(warm.map.get(syncKey), before);
+	assert.ok(warm.options.queries.includes("getProxies"));
+});
+
+test("a warm core still serving only built-ins downloads a replacement", async () => {
 	const x = boot();
 	await x.svc.loginBluelayer("fixture", "fake");
 	x.options.onProxies = () => ({ proxies: x.stats().activated < 2
 		? { DIRECT: { type: "Direct" } }
 		: { node: { type: "Socks5" } } });
 	await x.svc.bootstrapBluelayer();
-	assert.equal(x.stats().fetches, 1);
-	assert.equal(x.stats().activated, 2);
-	assert.equal(x.svc.getBluelayerState().restoreWarning, undefined);
-});
-
-test("a different active UID is corrected even if the other profile has nodes", async () => {
-	const x = boot();
-	await x.svc.loginBluelayer("fixture", "fake");
-	x.setCurrent("different");
-	await x.svc.bootstrapBluelayer();
-	assert.equal(x.stats().activated, 2);
-	assert.equal(x.stats().fetches, 1);
-});
-
-test("failed local activation downloads a replacement once", async () => {
-	const x = boot();
-	await x.svc.loginBluelayer("fixture", "fake");
-	x.setCurrent(undefined);
-	x.options.rejectLocalOnce = true;
-	await x.svc.bootstrapBluelayer();
-	assert.equal(x.stats().activated, 3);
 	assert.equal(x.stats().fetches, 2);
+	assert.equal(x.stats().activated, 2);
 	assert.equal(x.svc.getBluelayerState().restoreWarning, undefined);
+});
+
+test("expiry of the daily metadata forces a fresh native request", async () => {
+	const x = boot();
+	await x.svc.loginBluelayer("fixture", "fake");
+	const cache = JSON.parse(x.map.get(syncKey));
+	cache.fetchedAt = Date.now() - day;
+	x.map.set(syncKey, JSON.stringify(cache));
+	await x.svc.bootstrapBluelayer();
+	assert.equal(x.stats().fetches, 2);
+	assert.ok(JSON.parse(x.map.get(syncKey)).fetchedAt > cache.fetchedAt);
+});
+
+test("a changed subscription URL must supersede a healthy in-memory subscription", async () => {
+	const x = boot();
+	await x.svc.loginBluelayer("fixture", "fake");
+	const old = JSON.parse(x.map.get(syncKey));
+	x.options.onInfo = () => ok({ code: 200, data: {
+		...user, pc_sub: "http://wrong.example:8080/new?token=ab%2Bcd#not-a-query",
+	} });
+	await x.svc.bootstrapBluelayer();
+	assert.equal(x.stats().fetches, 2);
+	assert.match(x.options.loaded[1], /^https:\/\/panel\.example\.test\/new\?token=ab%2Bcd&t=\d+$/);
+	assert.notEqual(JSON.parse(x.map.get(syncKey)).subscriptionHash, old.subscriptionHash);
 });
 
 test("paid userinfo omitting subscription URL preserves same account login data; explicit removal is honored", async () => {
@@ -430,12 +475,12 @@ test("paid userinfo omitting subscription URL preserves same account login data;
 	delete summary.pc_sub;
 	x.options.onInfo = () => ok({code: 200, data: summary});
 	await x.svc.bootstrapBluelayer();
-	assert.equal(x.stats().profiles, 1);
+	assert.equal(x.stats().active, true);
 	assert.equal(x.stats().resets, 0);
 	assert.equal(x.svc.getBluelayerState().session.userInfo.pc_sub, user.pc_sub);
 	x.options.onInfo = () => ok({ code: 200, data: { ...summary, pc_sub: "" } });
 	await x.svc.bootstrapBluelayer();
-	assert.equal(x.stats().profiles, 0);
+	assert.equal(x.stats().active, false);
 });
 
 test("an expired plan never reactivates a cached profile", async () => {
@@ -444,32 +489,187 @@ test("an expired plan never reactivates a cached profile", async () => {
 	x.options.onInfo = () => ok({code: 200, data: { ...user, class_expire: "2000-01-01" }});
 	await x.svc.bootstrapBluelayer();
 	assert.equal(x.stats().activated, 1);
-	assert.equal(x.stats().profiles, 0);
+	assert.equal(x.stats().active, false);
 });
 
-test("offline restart can activate the identified local profile, without re-downloading", async () => {
+test("offline restart reuses healthy native memory, never a disk profile", async () => {
 	const x = boot();
 	await x.svc.loginBluelayer("fixture", "fake");
-	x.setCurrent(undefined);
 	x.options.onInfo = () => { throw new Error("network timeout"); };
 	await x.svc.bootstrapBluelayer();
-	assert.equal(x.stats().activated, 2);
+	assert.equal(x.stats().activated, 1);
 	assert.equal(x.stats().fetches, 1);
+	assert.equal(x.stats().probes, 1);
 	assert.ok(x.svc.getBluelayerState().authenticated);
+	assert.ok(x.svc.getBluelayerState().restoreWarning);
 });
 
-test("logout during a cached reactivation drains the old session before clearing profiles", async () => {
+test("offline cold start keeps the login but retries on reconnect without waiting a day", async () => {
 	const x = boot();
 	await x.svc.loginBluelayer("fixture", "fake");
-	x.setCurrent(undefined);
+	const cold = boot(null, x.map);
+	cold.options.onInfo = () => { throw new Error("network timeout"); };
+	await cold.svc.bootstrapBluelayer();
+	assert.ok(cold.svc.getBluelayerState().authenticated);
+	assert.equal(cold.stats().active, false);
+	assert.equal(cold.map.has(syncKey), false);
+	const stop = cold.svc.startSubscriptionMaintenance();
+	assert.ok([...cold.timers.values()][0].ms <= 5 * 60 * 1000);
+	cold.options.onInfo = () => ok({ code: 200, data: user });
+	cold.events.get("online")();
+	await [...cold.timers.values()].find(timer => timer.ms === 200).callback();
+	assert.equal(cold.stats().fetches, 1);
+	assert.equal(cold.stats().active, true);
+	assert.equal(cold.svc.getBluelayerState().restoreWarning, undefined);
+	stop();
+});
+
+test("logout during a memory probe drains the old session before clearing routes", async () => {
+	const x = boot();
+	await x.svc.loginBluelayer("fixture", "fake");
 	const started = gate(), done = gate();
-	x.options.onActivate = () => { started.resolve(); return done.promise; };
+	x.options.onProbe = () => { started.resolve(); return done.promise; };
 	const restore = x.svc.bootstrapBluelayer();
 	await started.promise;
 	const logout = x.svc.logoutBluelayer();
 	done.resolve();
 	await Promise.all([restore, logout]);
-	assert.equal(x.stats().profiles, 0);
+	assert.equal(x.stats().active, false);
 	assert.equal(x.stats().fetches, 1);
 	assert.equal(x.svc.getBluelayerState().authenticated, false);
+	assert.ok(x.options.resetQueries.includes("getProxies"));
+	assert.ok(x.options.resetQueries.includes("getProxyProviders"));
+	assert.ok(x.options.resetQueries.includes("getRuntimeConfig"));
+});
+
+test("native activation never imports YAML into the webview or serializes unsolicited panel fields", async () => {
+	const x = boot();
+	const marker = "fixture-sensitive-credential";
+	const unexpected = {
+		"proxy-providers": { provider: { url: marker } }, proxies: [{ password: marker }],
+		yaml: "proxies: [" + marker + "]", defaultProxy: marker, android_sub: [marker],
+	};
+	x.options.onLogin = () => ({ ...user, ...unexpected, traffic: { total: 3, used: 2, ...unexpected } });
+	x.options.nav = { login: { ...unexpected, bgDesc: "hello" }, nav: [{ ...unexpected, desc: "ok" }], ...unexpected };
+	x.options.onProxies = () => ({ proxies: { [marker]: { type: "Socks5", password: marker } } });
+	await x.svc.loginBluelayer("fixture", "fake");
+	assert.equal(x.options.loaded.length, 1);
+	assert.match(x.options.loaded[0], /^https:\/\/panel\.example\.test\/subscription\/test\?t=\d+$/);
+	const stored = Buffer.from(x.map.get(key), "base64").toString();
+	assert.ok(!stored.includes(marker));
+	assert.equal(JSON.parse(stored).userInfo.pc_sub, user.pc_sub);
+	assert.ok(!JSON.stringify([...x.map]).includes(marker));
+	assert.ok(!JSON.stringify(x.options.diagnostics).includes(marker));
+	assert.doesNotMatch(serviceSrc, /\b(?:saveProfileFile|createProfile|patchProfilesConfig|fetchSubscriptionText|readProfileFile)\b/);
+});
+
+test("restore removes obsolete raw node names, not unrelated preferences", async () => {
+	const x = boot();
+	x.map.set("clash-verge-selected-proxy:uid", "private-node");
+	x.map.set("clash-verge-selected-proxy-group:uid", "group");
+	await x.svc.bootstrapBluelayer();
+	assert.equal(x.map.has("clash-verge-selected-proxy:uid"), false);
+	assert.equal(x.map.get("clash-verge-selected-proxy-group:uid"), "group");
+});
+
+test("a stale or missing login cannot inherit a live native subscription", async () => {
+	for (const stored of [null, { ...existing, createdAt: Date.now() - 7 * day }]) {
+		const x = boot(stored);
+		x.native.active = true;
+		await x.svc.bootstrapBluelayer();
+		assert.equal(x.svc.getBluelayerState().authenticated, false);
+		assert.equal(x.stats().active, false);
+		assert.equal(x.stats().fetches, 0);
+		assert.equal(x.stats().resets, 1);
+	}
+});
+
+test("notice-only or revoked subscriptions clear a running account immediately", async () => {
+	for (const outcome of ["notice", "free", "auth"]) {
+		const x = boot();
+		await x.svc.loginBluelayer("fixture", "fake");
+		if (outcome === "notice") x.options.notice = true;
+		if (outcome === "free") x.options.onInfo = () => ok({ code: 200, data: { ...user, class: 0 } });
+		if (outcome === "auth") {
+			x.options.onInfo = () => ok({ code: 403 });
+			await assert.rejects(x.svc.refreshBluelayerSubscription());
+		} else {
+			await x.svc.refreshBluelayerSubscription();
+		}
+		assert.equal(x.svc.canUseBluelayer(x.svc.getBluelayerState().session), false);
+		assert.equal(x.svc.getBluelayerState().authenticated, outcome !== "auth");
+		assert.equal(x.stats().active, false);
+		assert.equal(x.map.has(syncKey), false);
+		assert.equal(x.stats().resets, 1);
+		assert.equal(x.selection.currentSelectionScope(), null);
+	}
+});
+
+test("direct account switch waits for old activation and cannot expose old metadata", async () => {
+	const x = boot();
+	await x.svc.loginBluelayer("fixture", "fake");
+	const started = gate(), finish = gate();
+	x.options.onActivate = () => { started.resolve(); return finish.promise; };
+	const refresh = x.svc.refreshBluelayerSubscription();
+	await started.promise;
+	x.options.onLogin = () => ({ ...user, username: "other", pc_sub: "/other" });
+	const login = x.svc.loginBluelayer("other", "fake");
+	assert.equal(x.map.has(syncKey), false);
+	finish.resolve();
+	await Promise.all([login, assert.rejects(refresh)]);
+	assert.equal(x.svc.getBluelayerState().session.username, "other");
+	assert.equal(x.stats().clears, 1);
+	assert.equal(x.stats().active, true);
+	assert.match(x.options.loaded.at(-1), /\/other\?t=/);
+});
+
+test("only digests survive a restart and only still-present selectors are restored", async () => {
+	const x = boot();
+	await x.svc.loginBluelayer("fixture", "fake");
+	const scope = x.selection.currentSelectionScope();
+	for (const group of ["private-group", "GLOBAL", "missing"])
+		await x.selection.rememberManagedChoice(scope, group, "private-node");
+	assert.doesNotMatch(JSON.stringify([...x.map]), /private-node|private-group/);
+	const cold = boot(null, x.map);
+	cold.options.onProxies = () => ({ proxies: {
+		"private-group": { type: "Selector", all: ["other", "private-node"], now: "other" },
+		GLOBAL: { type: "Selector", all: ["other", "private-node"], now: "other" },
+		missing: { type: "Selector", all: ["other"], now: "other" },
+	} });
+	await cold.svc.bootstrapBluelayer();
+	assert.deepEqual(cold.options.selections, [["private-group", "private-node"], ["GLOBAL", "private-node"]]);
+	cold.options.selections = [];
+	cold.options.onInfo = () => ok({ code: 200, data: { ...user, pc_sub: "/changed" } });
+	await cold.svc.refreshBluelayerSubscription();
+	assert.equal(cold.options.selections.length, 0);
+});
+
+test("native rejection never displays its URL or logs it in diagnostics", async () => {
+	const x = boot();
+	x.options.rejectLoad = true;
+	await assert.rejects(x.svc.loginBluelayer("fixture", "fake"), error =>
+		!error.message.includes("subscription/test"));
+	assert.equal(x.stats().fetches, 2);
+	assert.equal(x.map.has(syncKey), false);
+	assert.ok(!JSON.stringify(x.options.diagnostics).includes("subscription/test"));
+});
+
+test("a blocked download cannot delay logout or replace the next login", { timeout: 2500 }, async () => {
+	const x = boot();
+	await x.svc.loginBluelayer("fixture", "fake");
+	const started = gate(), finish = gate();
+	x.options.onActivate = () => { started.resolve(); return finish.promise; };
+	const rejected = assert.rejects(x.svc.refreshBluelayerSubscription());
+	await started.promise;
+	await x.svc.logoutBluelayer();
+	await rejected;
+	assert.equal(x.native.active, false);
+	x.options.onActivate = undefined;
+	x.options.onLogin = () => ({ ...user, username: "other", pc_sub: "/other" });
+	await x.svc.loginBluelayer("other", "fake");
+	finish.resolve();
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(x.stats().activated, 2);
+	assert.equal(x.svc.getBluelayerState().session.username, "other");
+	assert.equal(x.native.active, true);
 });

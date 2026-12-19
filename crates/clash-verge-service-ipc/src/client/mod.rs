@@ -106,13 +106,60 @@ pub async fn is_reinstall_service_needed() -> bool {
         }
 }
 
-pub async fn start_clash(body: &ClashConfig) -> Result<Response<()>> {
+// Do not send a subscription to a path-only daemon even if a reinstall failed.
+// A full configuration is larger than the regular IPC health probes.
+async fn runtime_client() -> Result<IpcHttpClient> {
     let client = connect().await?;
-    let payload = body.to_json_value()?;
+    let version = client
+        .get(IpcCommand::GetVersion.as_ref())
+        .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await?
+        .json::<Response<String>>()?;
+    anyhow::ensure!(
+        version.code == 0 && version.data.as_deref() == Some(crate::VERSION),
+        "Bluelayer service upgrade required"
+    );
+    Ok(client)
+}
+
+fn checked_payload(value: serde_json::Value) -> Result<serde_json::Value> {
+    // kode-bridge 0.3.x accepts a 10 MiB request including HTTP headers.
+    anyhow::ensure!(
+        serde_json::to_vec(&value)?.len() <= 10 * 1024 * 1024 - 4096,
+        "Configuration exceeds the service request limit"
+    );
+    Ok(value)
+}
+
+pub async fn start_clash(body: &ClashConfig) -> Result<Response<()>> {
+    anyhow::ensure!(
+        !body.core_config.config_yaml.trim().is_empty(),
+        "Empty runtime configuration"
+    );
+    let payload = checked_payload(body.to_json_value()?)?;
+    let client = runtime_client().await?;
     let response = client
         .post(IpcCommand::StartClash.as_ref())
         .json_body(&payload)
         .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?
+        .json::<Response<()>>()?;
+    Ok(response)
+}
+
+pub async fn sync_runtime(config_yaml: &str) -> Result<Response<()>> {
+    anyhow::ensure!(!config_yaml.trim().is_empty(), "Empty runtime configuration");
+    let payload = checked_payload(serde_json::Value::String(config_yaml.to_owned()))?;
+    let client = runtime_client().await?;
+    let response = client
+        .put(IpcCommand::SyncRuntime.as_ref())
+        .json_body(&payload)
+        .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT)
+        .timeout(Duration::from_secs(5))
         .send()
         .await?
         .json::<Response<()>>()?;

@@ -1,0 +1,99 @@
+name: Verify desktop beta.6
+on:
+  push:
+    branches: ['development/desktop-1.0.7-beta.6']
+permissions:
+  contents: read
+concurrency:
+  group: verify-desktop-beta6-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  HUSKY: '0'
+  RUSTUP_TOOLCHAIN: '1.91.0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+jobs:
+  verify:
+    name: Verify ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { runner: windows-2022, target: x86_64-pc-windows-msvc }
+          - { runner: macos-15, target: aarch64-apple-darwin }
+    defaults:
+      run:
+        shell: bash
+    env:
+      BLUELAYER_BUILD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+          cache: pnpm
+      - name: Configure macOS toolchain
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          echo "RUSTUP_HOME=$RUNNER_TEMP/bluelayer-rustup" >> "$GITHUB_ENV"
+          echo 'MACOSX_DEPLOYMENT_TARGET=11.0' >> "$GITHUB_ENV"
+      - name: Install Ubuntu desktop development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev libdbus-1-dev libudev-dev
+      - name: Install locked dependencies
+        id: toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc -Vv
+          pnpm install --frozen-lockfile
+      - name: Check desktop types and frontend regressions
+        run: |
+          pnpm run typecheck
+          node --test scripts/tests/*.test.mjs
+      - name: Extract SHA-256 verified beta.5 test resources
+        id: assets
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/prepare-beta6-tests.sh
+      - name: Check stable and alpha core configuration in memory
+        if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
+        run: node scripts/verify-memory-core.mjs "$BLUELAYER_BUILD_TARGET"
+      - name: Cache Cargo dependencies and native test compilation
+        if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
+        uses: actions/cache@v4
+        with:
+          save-always: true
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/${{ matrix.target }}/debug
+          key: beta6-v1-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            beta6-v1-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - name: Verify Rust controller with synthetic and real IPC
+        if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
+        run: |
+          cargo test --locked -p bluelayer-core-snapshot --lib
+          node scripts/tests/core-snapshot-smoke.mjs "$BLUELAYER_BUILD_TARGET"
+      - name: Verify platform, service and real routing regressions
+        id: native
+        if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
+        run: bash packaging/check-target.sh "$BLUELAYER_BUILD_TARGET"
+      - name: Verify memory configuration and panel behavior
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        run: |
+          cargo test --locked --target "$BLUELAYER_BUILD_TARGET" -p bluelayer --no-default-features --lib -- memory core::manager::input::tests cmd::panel::tests

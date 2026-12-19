@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, IClashTemp, IProfiles, IVerge},
+    config::{Config, IClashTemp, IProfiles, IVerge, memory},
     core::backup,
     process::AsyncHandler,
     utils::{
@@ -13,7 +13,7 @@ use clash_verge_logging::{Type, logging};
 use reqwest_dav::list_cmd::ListFile;
 use serde::Serialize;
 use smartstring::alias::String;
-use std::path::PathBuf;
+use std::{fs::File, io::Cursor, path::PathBuf};
 use tokio::fs;
 
 #[derive(Debug, Serialize)]
@@ -22,6 +22,17 @@ pub struct LocalBackupFile {
     pub path: String,
     pub last_modified: String,
     pub content_length: u64,
+}
+
+/// A backup cannot supply the managed entry. Keep only the current session's live snapshot.
+fn keep_active_subscription(restored: &mut IProfiles, live: &IProfiles) {
+    if live.memory_active()
+        && let Ok(item) = live.get_item(memory::UID)
+    {
+        restored.items.get_or_insert_with(Vec::new).push(item.clone());
+        restored.current = live.current.clone();
+        restored.memory = live.memory.clone();
+    }
 }
 
 /// Load restored verge.yaml from disk, merge back WebDAV creds, save, and sync memory.
@@ -46,12 +57,14 @@ async fn finalize_restored_verge_config(
     });
     clash_draft.apply();
 
-    let restored_profiles = IProfiles::new().await;
+    let mut restored_profiles = IProfiles::new().await;
     let profiles_draft = Config::profiles().await;
-    profiles_draft.edit_draft(|d| {
-        *d = restored_profiles.clone();
-    });
-    profiles_draft.apply();
+    {
+        let _guard = memory::APPLY_LOCK.lock().await;
+        keep_active_subscription(&mut restored_profiles, &profiles_draft.data_arc());
+        profiles_draft.edit_draft(|d| *d = restored_profiles);
+        profiles_draft.apply();
+    }
 
     let verge_draft = Config::verge().await;
     verge_draft.edit_draft(|d| {
@@ -115,26 +128,13 @@ pub async fn restore_webdav_backup(filename: String) -> Result<()> {
     let webdav_username = verge_data.webdav_username.clone();
     let webdav_password = verge_data.webdav_password.clone();
 
-    let backup_storage_path = app_home_dir()
-        .map_err(|e| anyhow::anyhow!("Failed to get app home dir: {e}"))?
-        .join(filename.as_str());
-    backup::WebDavClient::global()
-        .download(filename, backup_storage_path.clone())
-        .await
-        .map_err(|err| {
-            logging!(error, Type::Backup, "Failed to download WebDAV backup file: {err:#?}");
-            err
-        })?;
-
-    // extract zip file
-    let value = backup_storage_path.clone();
-    let file = AsyncHandler::spawn_blocking(move || std::fs::File::open(&value)).await??;
-    let mut zip = zip::ZipArchive::new(file)?;
-    zip.extract(app_home_dir()?)?;
-    let res = finalize_restored_verge_config(webdav_url, webdav_username, webdav_password).await;
-    // Finally remove the temp file (attempt cleanup even if finalize fails)
-    let _ = backup_storage_path.remove_if_exists().await;
-    res
+    let contents = backup::WebDavClient::global().download(filename).await.map_err(|err| {
+        logging!(error, Type::Backup, "Failed to download WebDAV backup file: {err:#?}");
+        err
+    })?;
+    let home = app_home_dir()?;
+    AsyncHandler::spawn_blocking(move || backup::Backup::from_archive(Cursor::new(contents))?.restore(&home)).await??;
+    finalize_restored_verge_config(webdav_url, webdav_username, webdav_password).await
 }
 
 /// Create a backup and save to local storage
@@ -213,9 +213,9 @@ pub async fn import_local_backup(source: String) -> Result<String> {
         return Err(anyhow!("Backup file already exists: {file_name}"));
     }
 
-    fs::copy(&source_path, &target_path)
-        .await
-        .map_err(|err| anyhow!("Failed to import backup file: {err:#?}"))?;
+    let original = source_path.clone();
+    AsyncHandler::spawn_blocking(move || backup::Backup::from_archive(File::open(original)?)?.save_new(&target_path))
+        .await??;
 
     Ok(file_name.to_string().into())
 }
@@ -225,24 +225,23 @@ async fn move_file(from: PathBuf, to: PathBuf) -> Result<()> {
         fs::create_dir_all(parent).await?;
     }
 
-    match fs::rename(&from, &to).await {
-        Ok(_) => Ok(()),
-        Err(rename_err) => {
-            // Attempt copy + remove as fallback, covering cross-device moves
-            logging!(
-                warn,
-                Type::Backup,
-                "Failed to rename backup file directly, fallback to copy/remove: {rename_err:#?}"
-            );
-            fs::copy(&from, &to)
-                .await
-                .map_err(|err| anyhow!("Failed to copy backup file: {err:#?}"))?;
-            fs::remove_file(&from)
-                .await
-                .map_err(|err| anyhow!("Failed to remove temp backup file: {err:#?}"))?;
-            Ok(())
-        }
+    // A same-second backup must never replace an existing local archive.
+    use tokio::io::AsyncWriteExt as _;
+    let mut source = fs::File::open(&from).await?;
+    let mut destination = fs::File::create_new(&to).await?;
+    let transfer = async {
+        tokio::io::copy(&mut source, &mut destination).await?;
+        destination.flush().await
     }
+    .await;
+    drop(destination);
+    if let Err(err) = transfer {
+        let _ = fs::remove_file(to).await;
+        return Err(err.into());
+    }
+    drop(source);
+    fs::remove_file(from).await?;
+    Ok(())
 }
 
 /// List local backups
@@ -311,9 +310,9 @@ pub async fn restore_local_backup(filename: String) -> Result<()> {
         )
     };
 
-    let file = AsyncHandler::spawn_blocking(move || std::fs::File::open(&target_path)).await??;
-    let mut zip = zip::ZipArchive::new(file)?;
-    zip.extract(app_home_dir()?)?;
+    let home = app_home_dir()?;
+    AsyncHandler::spawn_blocking(move || backup::Backup::from_archive(File::open(target_path)?)?.restore(&home))
+        .await??;
     finalize_restored_verge_config(webdav_url, webdav_username, webdav_password).await?;
     Ok(())
 }
@@ -331,9 +330,29 @@ pub async fn export_local_backup(filename: String, destination: String) -> Resul
         fs::create_dir_all(parent).await?;
     }
 
-    fs::copy(&source_path, &dest_path)
-        .await
-        .map(|_| ())
-        .map_err(|err| anyhow!("Failed to export backup file: {err:#?}"))?;
-    Ok(())
+    AsyncHandler::spawn_blocking(move || backup::Backup::from_archive(File::open(source_path)?)?.save_new(&dest_path))
+        .await?
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn memory_restore_keeps_only_a_current_live_session() -> Result<()> {
+        let mut live = IProfiles::default();
+        live.set_memory(serde_yaml_ng::from_str("proxies: [{name: synthetic}]")?);
+        let mut restored: IProfiles =
+            serde_yaml_ng::from_str("current: Luser\nitems: [{uid: Luser, file: Luser.yaml}]")?;
+        keep_active_subscription(&mut restored, &live);
+        assert!(restored.memory_active());
+        assert!(restored.get_item(memory::UID)?.file.is_none());
+        assert!(restored.get_item("Luser").is_ok());
+        let mut after_logout = restored.disk_snapshot();
+        keep_active_subscription(&mut after_logout, &IProfiles::default());
+        assert!(!after_logout.memory_active());
+        assert!(after_logout.get_item(memory::UID).is_err());
+        assert!(after_logout.get_item("Luser").is_ok());
+        Ok(())
+    }
 }

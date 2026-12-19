@@ -141,14 +141,17 @@ function loadService(http, entries = []) {
 		writeBluelayerDiagnostic: async (record) => {
 			records.push(record);
 		},
-		getProfiles: async () => ({ items: [] }),
+		hasManagedSubscription: async () => false,
+		clearManagedSubscription: async () => {},
 		patchVergeConfig: async () => {},
 	};
 	const modules = {
 		react: reactStub,
+		"tauri-plugin-mihomo-api": {},
+		"@/services/managed-selection": { setSelectionScope() {} },
 		"@/services/cmds": commands,
 		"@/services/query-client": {
-			queryClient: { invalidateQueries: async () => {} },
+			queryClient: { invalidateQueries: async () => {}, resetQueries: async () => {} },
 		},
 		"@/utils/bluelayer-diagnostics": diagnostics,
 		"@/utils/bluelayer-payload": { parseV1Payload },

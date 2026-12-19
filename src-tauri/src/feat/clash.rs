@@ -104,8 +104,7 @@ pub async fn change_clash_mode_with_proxy(
     preferred_proxy: Option<String>,
 ) -> anyhow::Result<serde_json::Value> {
     use super::clash_mode::{NativeModeApi, apply_mode};
-    static MODE_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = MODE_CHANGE.lock().await;
+    let _guard = crate::config::memory::APPLY_LOCK.lock().await;
     if !matches!(mode.as_str(), "rule" | "global" | "direct") {
         anyhow::bail!("不支持的代理模式");
     }
@@ -161,6 +160,15 @@ pub async fn change_clash_mode_with_proxy(
             }
         });
         Config::runtime().await.apply();
+        if matches!(
+            *CoreManager::global().get_running_mode(),
+            crate::core::manager::RunningMode::Service
+        ) {
+            let yaml = Config::runtime_yaml().await?;
+            if crate::core::service::sync_service_runtime(&yaml).await.is_err() {
+                CoreManager::global().restart_core().await?;
+            }
+        }
         if let Some(target) = &applied.global_target
             && save_global_choice(target).await.is_err()
         {

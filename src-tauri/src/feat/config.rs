@@ -18,8 +18,10 @@ pub async fn patch_clash(patch: &Mapping) -> Result<()> {
     let res = {
         // 激活订阅
         if patch.get("secret").is_some() || patch.get("external-controller").is_some() {
+            let _guard = crate::config::memory::APPLY_LOCK.lock().await;
             Config::generate().await?;
             CoreManager::global().restart_core().await?;
+            Config::runtime().await.apply();
         } else {
             if patch.get("mode").is_some() {
                 tray::Tray::global().update_menu_and_icon().await;
@@ -222,8 +224,10 @@ async fn process_terminated_flags(update_flags: UpdateFlags, patch: &IVerge) -> 
 
     // Process updates based on flags
     if update_flags.contains(UpdateFlags::RESTART_CORE) {
+        let _guard = crate::config::memory::APPLY_LOCK.lock().await;
         Config::generate().await?;
         CoreManager::global().restart_core().await?;
+        Config::runtime().await.apply();
     }
     if update_flags.contains(UpdateFlags::CLASH_CONFIG) {
         // Explicit TUN changes can arrive immediately after a profile refresh.

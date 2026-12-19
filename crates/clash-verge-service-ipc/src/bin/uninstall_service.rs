@@ -79,8 +79,15 @@ fn main() -> anyhow::Result<()> {
         if let Err(err) = service.stop() {
             eprintln!("{err}");
         }
-        // Wait for service to stop
-        thread::sleep(Duration::from_secs(1));
+        // Do not race the next installer while the old service image is locked.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while service.query_status()?.current_state != ServiceState::Stopped {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "Timed out stopping Bluelayer service"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     service.delete()?;

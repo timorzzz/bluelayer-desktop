@@ -216,6 +216,10 @@ function createHook(select, confirms = true) {
 				};
 			if (name === "@/hooks/use-verge") return { useVerge: vergeStub };
 			if (name === "@/utils/debug") return { debugLog() {} };
+			if (name === "@/services/managed-selection") return {
+				MANAGED_PROFILE_ID: "bluelayer-memory",
+				currentSelectionScope: () => null,
+			};
 			if (name === "@/services/cmds")
 				return {
 					getProfiles: async () => profiles,

@@ -108,6 +108,7 @@ mod tests {
         let clash_config = ClashConfig {
             core_config: CoreConfig {
                 core_path: bin_path().to_string_lossy().to_string(),
+                config_yaml: "mode: rule\n".to_string(),
                 ..Default::default()
             },
             log_config: Default::default(),

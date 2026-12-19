@@ -11,8 +11,12 @@ use tokio::task::JoinHandle;
 use tracing::{info, trace};
 
 pub async fn run_ipc_server() -> Result<JoinHandle<Result<()>>> {
-    make_ipc_dir().await?;
-    cleanup_stale_ipc_socket().await?;
+    #[cfg(unix)]
+    let lease = {
+        let lease = lock_ipc_dir()?;
+        cleanup_stale_ipc_socket(std::path::Path::new(crate::IPC_PATH)).await?;
+        lease
+    };
     init_ipc_state().await?;
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -30,6 +34,8 @@ pub async fn run_ipc_server() -> Result<JoinHandle<Result<()>>> {
 
     if let Some(mut server) = guard.take() {
         let handle = tokio::spawn(async move {
+            #[cfg(unix)]
+            let _lease = lease;
             #[cfg(unix)]
             let res = tokio::select! {
                 res = unsafe{ platform_lib::umask(0o007); server.serve() } => res,
@@ -56,7 +62,17 @@ pub async fn run_ipc_server() -> Result<JoinHandle<Result<()>>> {
 
             // Binding is asynchronous; a fixed sleep can terminate a healthy slow startup.
             if let Err(error) = super::readiness::wait_for_listener(
-                || fs::set_permissions(IPC_PATH, Permissions::from_mode(0o777)),
+                || async {
+                    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                    let m = fs::symlink_metadata(IPC_PATH).await?;
+                    if !m.file_type().is_socket() || m.uid() != nix::unistd::Uid::effective().as_raw() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "Unexpected service socket",
+                        ));
+                    }
+                    fs::set_permissions(IPC_PATH, Permissions::from_mode(0o660)).await
+                },
                 &mut handle,
                 Duration::from_secs(5),
             )
@@ -65,8 +81,6 @@ pub async fn run_ipc_server() -> Result<JoinHandle<Result<()>>> {
                 handle.abort();
                 return Err(error);
             }
-
-            spawn_socket_dir_watchdog();
         }
         Ok(handle)
     } else {
@@ -96,139 +110,74 @@ pub async fn stop_ipc_server() -> Result<()> {
         *guard = None;
     }
 
-    cleanup_ipc_path().await?;
+    // Any leftover socket is checked under the next instance's exclusive
+    // directory lock. Never remove another listener when releasing our lock.
     #[cfg(windows)]
     tokio::time::sleep(std::time::Duration::from_millis(70)).await;
 
     Ok(())
 }
 
-async fn make_ipc_dir() -> Result<()> {
-    #[cfg(unix)]
+/// Only the daemon may modify the directory. The group assigned by launchd or
+/// systemd can traverse it and use the socket, without a world-writable endpoint.
+#[cfg(unix)]
+fn lock_ipc_dir() -> std::io::Result<std::fs::File> {
+    use std::{
+        fs::{self, DirBuilder, OpenOptions},
+        io::{Error, ErrorKind},
+        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        path::Path,
+    };
+    let dir = Path::new(crate::IPC_PATH)
+        .parent()
+        .ok_or_else(|| Error::other("IPC directory required"))?;
+    if let Err(e) = DirBuilder::new().mode(0o750).create(dir)
+        && e.kind() != ErrorKind::AlreadyExists
     {
-        use crate::IPC_PATH;
-        use std::fs::Permissions;
-        use std::os::unix::fs::PermissionsExt;
-        use std::path::Path;
-        use tokio::fs;
-
-        let Some(dir_path) = Path::new(IPC_PATH).parent() else {
-            return Ok(());
-        };
-
-        if !dir_path.exists() {
-            fs::create_dir_all(dir_path).await?;
-        }
-
-        // We need to ensure compatibility with sudo GID through the terminal
-        let gid = std::env::var("SUDO_GID")
-            .ok()
-            .and_then(|s| s.parse::<platform_lib::gid_t>().ok())
-            .unwrap_or_else(|| unsafe { platform_lib::getgid() });
-
-        if let Ok(c_path) = std::ffi::CString::new(dir_path.to_string_lossy().as_bytes()) {
-            unsafe {
-                if platform_lib::chown(c_path.as_ptr(), platform_lib::uid_t::MAX, gid) != 0 {
-                    let err = std::io::Error::last_os_error();
-                    log::warn!("Failed to chown directory {:?} to gid {}: {}", dir_path, gid, err);
-                }
-            }
-        }
-
-        // See issues in https://github.com/clash-verge-rev/clash-verge-rev/issues/6149
-        // Apply the SetGID bit (0o2000) to ensure the IPC socket inherits the directory's group ID.
-        // The mode is set to 0o2770 (rwxrws---) to permit the designated user group (e.g., staff
-        // on macOS or the primary group on Linux) to manage the socket's lifecycle. This prevents
-        // permission denied errors when the GUI process, running with non-root privileges,
-        // attempts to recreate the socket during service initialization or sidecar fallbacks.
-        fs::set_permissions(dir_path, Permissions::from_mode(0o2770)).await?;
+        return Err(e);
     }
-    #[cfg(windows)]
-    {
-        // No directory creation needed for Windows named pipes
+    let lease = OpenOptions::new()
+        .read(true)
+        .custom_flags(platform_lib::O_DIRECTORY | platform_lib::O_NOFOLLOW)
+        .open(dir)?;
+    lease
+        .try_lock()
+        .map_err(|_| Error::new(ErrorKind::AddrInUse, "Service directory is already in use"))?;
+    let meta = lease.metadata()?;
+    if meta.uid() != nix::unistd::Uid::effective().as_raw() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "Unexpected service directory owner",
+        ));
     }
-    Ok(())
-}
-
-async fn cleanup_ipc_path() -> Result<()> {
-    #[cfg(unix)]
-    {
-        use crate::IPC_PATH;
-        use std::path::Path;
-        use tokio::fs;
-
-        if Path::new(IPC_PATH).exists() {
-            fs::remove_file(IPC_PATH).await?;
-        }
+    let gid = nix::unistd::Gid::effective().as_raw();
+    if meta.gid() != gid {
+        std::os::unix::fs::fchown(&lease, None, Some(gid))?;
     }
-    #[cfg(windows)]
-    {
-        // Named pipes on Windows are automatically cleaned up when the last handle is closed
-        // No manual cleanup needed
-    }
-    Ok(())
-}
-
-async fn cleanup_stale_ipc_socket() -> Result<()> {
-    #[cfg(unix)]
-    {
-        use crate::IPC_PATH;
-        use std::path::Path;
-        use tracing::warn;
-
-        let socket_path = Path::new(IPC_PATH);
-        if !socket_path.exists() {
-            return Ok(());
-        }
-
-        match tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            tokio::net::UnixStream::connect(IPC_PATH),
-        )
-        .await
-        {
-            Ok(Ok(_stream)) => {
-                warn!("Another instance listening on {}, removing stale socket", IPC_PATH);
-                tokio::fs::remove_file(IPC_PATH).await?;
-            }
-            _ => {
-                info!("Cleaning up stale IPC socket: {}", IPC_PATH);
-                tokio::fs::remove_file(IPC_PATH).await?;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {}
-    Ok(())
+    lease.set_permissions(fs::Permissions::from_mode(0o2750))?;
+    Ok(lease)
 }
 
 #[cfg(unix)]
-pub fn spawn_socket_dir_watchdog() {
-    use crate::IPC_PATH;
-    use std::path::Path;
-    use tracing::warn;
-
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-        loop {
-            interval.tick().await;
-
-            let socket_path = Path::new(IPC_PATH);
-            if let Some(dir) = socket_path.parent()
-                && !dir.exists()
-            {
-                warn!("IPC socket directory {:?} was deleted, recreating", dir);
-                if let Err(e) = tokio::fs::create_dir_all(dir).await {
-                    warn!("Failed to recreate IPC socket directory: {}", e);
-                    continue;
-                }
-                use std::fs::Permissions;
-                use std::os::unix::fs::PermissionsExt;
-                let _ = tokio::fs::set_permissions(dir, Permissions::from_mode(0o777)).await;
-                info!("IPC socket directory {:?} recreated", dir);
-            }
-        }
-    });
+async fn cleanup_stale_ipc_socket(path: &std::path::Path) -> std::io::Result<()> {
+    use std::{
+        io::{Error, ErrorKind},
+        os::unix::fs::{FileTypeExt, MetadataExt},
+    };
+    let first = match tokio::fs::symlink_metadata(path).await {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !first.file_type().is_socket() || first.uid() != nix::unistd::Uid::effective().as_raw() {
+        return Err(Error::new(ErrorKind::PermissionDenied, "Unexpected service endpoint"));
+    }
+    crate::ensure_ipc_idle(path).await?;
+    let last = tokio::fs::symlink_metadata(path).await?;
+    if first.dev() != last.dev() || first.ino() != last.ino() || !last.file_type().is_socket() {
+        return Err(Error::new(ErrorKind::AddrInUse, "Service endpoint changed"));
+    }
+    tokio::fs::remove_file(path).await
 }
 
 async fn init_ipc_state() -> Result<()> {
@@ -260,7 +209,7 @@ fn create_ipc_server(path: impl AsRef<std::path::Path>) -> Result<IpcHttpServer>
 
     #[cfg(windows)]
     {
-        let server = server.with_listener_security_descriptor("D:(A;;GA;;;WD)");
+        let server = server.with_listener_security_descriptor("D:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
         Ok(server)
     }
 }
@@ -291,10 +240,10 @@ fn create_ipc_router() -> Result<Router> {
                 Ok(start_clash) => {
                     match CORE_MANAGER.lock().await.start_core(start_clash).await {
                         Ok(_) => info!("Core started successfully"),
-                        Err(e) => {
+                        Err(_) => {
                             let json_value: Response<()> = Response {
                                 code: 1,
-                                message: format!("Failed to start core: {}", e),
+                                message: "Failed to start core".to_owned(),
                                 data: None,
                             };
                             return Ok(HttpResponse::builder()
@@ -313,11 +262,29 @@ fn create_ipc_router() -> Result<Router> {
                         .json(&json_value)?
                         .build())
                 }
-                Err(e) => Ok(HttpResponse::builder()
+                Err(_) => Ok(HttpResponse::builder()
                     .status(StatusCode::BAD_REQUEST)
-                    .text(format!("Invalid JSON: {}", e))
+                    .text("Invalid IPC request")
                     .build()),
             }
+        })
+        .put(IpcCommand::SyncRuntime.as_ref(), |ctx| async move {
+            ipc_request_context_to_auth_context(&ctx)?;
+            let accepted = match ctx.json::<String>() {
+                Ok(yaml) => CORE_MANAGER.lock().await.sync_runtime(yaml).await.is_ok(),
+                Err(_) => false,
+            };
+            let response: Response<()> = Response {
+                code: if accepted { 0 } else { 1 },
+                message: if accepted {
+                    "Synchronized"
+                } else {
+                    "Runtime synchronization rejected"
+                }
+                .to_owned(),
+                data: None,
+            };
+            Ok(HttpResponse::builder().status(StatusCode::OK).json(&response)?.build())
         })
         .get(IpcCommand::GetClashLogs.as_ref(), |ctx| async move {
             trace!("Received GetClashLogs command");
@@ -388,9 +355,9 @@ fn create_ipc_router() -> Result<Router> {
                         .json(&json_value)?
                         .build())
                 }
-                Err(e) => Ok(HttpResponse::builder()
+                Err(_) => Ok(HttpResponse::builder()
                     .status(StatusCode::BAD_REQUEST)
-                    .text(format!("Invalid JSON: {}", e))
+                    .text("Invalid IPC request")
                     .build()),
             }
         });

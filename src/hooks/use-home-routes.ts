@@ -5,6 +5,7 @@ import { useProfiles } from '@/hooks/use-profiles'
 import { useProxySelection } from '@/hooks/use-proxy-selection'
 import { useAppData } from '@/providers/app-data-context'
 import delayManager from '@/services/delay'
+import { currentSelectionScope, MANAGED_PROFILE_ID } from '@/services/managed-selection'
 import { showNotice } from '@/services/notice-service'
 import { isBuiltInProxy } from '@/utils/bluelayer-diagnostics'
 import { chooseSmartRouteGroup } from '@/utils/home-route-group'
@@ -41,7 +42,6 @@ type ProxyState = {
 
 const STORAGE_KEY_MANUAL_GROUP = 'clash-verge-manual-proxy-group'
 const STORAGE_KEY_GROUP = 'clash-verge-selected-proxy-group'
-const STORAGE_KEY_PROXY = 'clash-verge-selected-proxy'
 
 const normalizePolicyName = (value?: unknown) =>
   typeof value === 'string'
@@ -84,7 +84,9 @@ export const useHomeRoutes = () => {
   const mode = clashConfig?.mode?.toLowerCase() || 'rule'
   const isGlobalMode = mode === 'global'
   const isDirectMode = mode === 'direct'
-  const currentProfileId = currentProfile?.uid || null
+  const currentProfileId = currentProfile?.uid === MANAGED_PROFILE_ID
+    ? currentSelectionScope()?.hash ?? null
+    : currentProfile?.uid || null
 
   const [manualSelection, setManualSelection] = useState<{
     profileId: string | null
@@ -336,10 +338,6 @@ export const useHomeRoutes = () => {
       },
       displayProxy: prev.proxyData.records[newProxy] || null,
     }))
-
-    if (!isGlobalMode && !isDirectMode && currentProfileId) {
-      localStorage.setItem(`${STORAGE_KEY_PROXY}:${currentProfileId}`, newProxy)
-    }
 
     return true
   })

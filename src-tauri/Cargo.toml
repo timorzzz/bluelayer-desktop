@@ -1,6 +1,6 @@
 [package]
 name = "bluelayer"
-version = "1.0.7-beta.5"
+version = "1.0.7-beta.6"
 description = "Bluelayer desktop client"
 authors = ["zzzgydi", "Tunglies", "wonfen", "MystiPanda"]
 license = "GPL-3.0-only"
@@ -47,7 +47,7 @@ tauri = { workspace = true, features = [
 ] }
 parking_lot = { workspace = true }
 anyhow = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["process", "io-util"] }
 compact_str = { workspace = true }
 flexi_logger = { workspace = true }
 log = { workspace = true }

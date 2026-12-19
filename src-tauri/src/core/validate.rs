@@ -1,37 +1,25 @@
 use anyhow::Result;
-use scopeguard::defer;
 use smartstring::alias::String;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri_plugin_shell::ShellExt as _;
-use tokio::fs;
+use tokio::{fs, sync::Mutex};
 
-use crate::config::{Config, ConfigType};
-use crate::core::handle;
+use crate::config::Config;
+use crate::core::{handle, manager::input};
 use crate::singleton;
 use crate::utils::dirs;
 use clash_verge_logging::{Type, logging};
 
 pub struct CoreConfigValidator {
-    is_processing: AtomicBool,
+    validation: Mutex<()>,
 }
 
 impl CoreConfigValidator {
     pub const fn new() -> Self {
         Self {
-            is_processing: AtomicBool::new(false),
+            validation: Mutex::const_new(()),
         }
     }
 
-    pub fn try_start(&self) -> bool {
-        !self.is_processing.swap(true, Ordering::AcqRel)
-    }
-
-    pub fn finish(&self) {
-        self.is_processing.store(false, Ordering::Release)
-    }
-}
-
-impl CoreConfigValidator {
     /// 检查文件是否为脚本文件
     async fn is_script_file(path: &str) -> Result<bool> {
         // 1. 先通过扩展名快速判断
@@ -119,7 +107,15 @@ impl CoreConfigValidator {
             }
             Err(err) => {
                 // 使用标准化的前缀，以便错误处理函数能正确识别
-                let error_msg = format!("YAML syntax error: {err}").into();
+                let error_msg = match err.location() {
+                    Some(location) => format!(
+                        "YAML syntax error: line {}, column {}",
+                        location.line(),
+                        location.column()
+                    )
+                    .into(),
+                    None => "YAML syntax error: invalid YAML".into(),
+                };
                 logging!(error, Type::Validate, "YAML语法错误: {}", error_msg);
                 Ok((false, error_msg))
             }
@@ -164,9 +160,9 @@ impl CoreConfigValidator {
 
                 Ok((true, String::new()))
             }
-            Err(err) => {
-                let error_msg = format!("Script syntax error: {err}").into();
-                logging!(warn, Type::Validate, "脚本语法错误: {}", err);
+            Err(_) => {
+                let error_msg = "Script syntax error: invalid script".into();
+                logging!(warn, Type::Validate, "脚本语法错误");
                 //handle::Handle::notice_message("config_validate::script_syntax_error", &error_msg);
                 Ok((false, error_msg))
             }
@@ -223,81 +219,38 @@ impl CoreConfigValidator {
         Self::validate_config_internal(config_path).await
     }
 
-    /// 内部验证配置文件的实现
+    // Only explicit user files (e.g. DNS settings) enter this path. Generated
+    // runtime configurations go straight to validate_runtime_yaml.
     async fn validate_config_internal(config_path: &str) -> Result<(bool, String)> {
-        // 检查程序是否正在退出，如果是则跳过验证
+        let yaml = match fs::read_to_string(config_path).await {
+            Ok(yaml) => yaml,
+            Err(_) => return Ok((false, "Failed to read file: invalid configuration".into())),
+        };
+        Self::global().validate_runtime_yaml(&yaml).await
+    }
+
+    pub async fn validate_runtime_yaml(&self, yaml: &str) -> Result<(bool, String)> {
+        // Serialize concurrent requests. A busy validator must not report success
+        // for an untested snapshot.
+        let _guard = self.validation.lock().await;
+        input::require_config(yaml)?;
         if handle::Handle::global().is_exiting() {
-            logging!(info, Type::Validate, "应用正在退出，跳过验证");
-            return Ok((true, String::new()));
+            anyhow::bail!("Cannot validate configuration while exiting");
         }
-
-        logging!(info, Type::Validate, "开始验证配置文件: {}", config_path);
-
         let clash_core = Config::verge().await.latest_arc().get_valid_clash_core();
-        logging!(info, Type::Validate, "使用内核: {}", clash_core);
-
-        let app_handle = handle::Handle::app_handle();
-        let app_dir = dirs::app_home_dir()?;
-        let app_dir_str = dirs::path_to_str(&app_dir)?;
-        logging!(info, Type::Validate, "验证目录: {}", app_dir_str);
-
-        // 使用子进程运行clash验证配置
-        let command =
-            app_handle
-                .shell()
-                .sidecar(clash_core.as_str())?
-                .args(["-t", "-d", app_dir_str, "-f", config_path]);
-        let output = command.output().await?;
-
-        let status = &output.status;
-        let stderr = &output.stderr;
-        let stdout = &output.stdout;
-
-        // 检查进程退出状态和错误输出
-        let error_keywords = ["FATA", "fatal", "Parse config error", "level=fatal"];
-        let has_error = !status.success() || contains_any_keyword(stderr, &error_keywords);
-
-        logging!(info, Type::Validate, "-------- 验证结果 --------");
-
-        if !stderr.is_empty() {
-            logging!(info, Type::Validate, "stderr输出:\n{:?}", stderr);
-        }
-
-        if has_error {
-            logging!(info, Type::Validate, "发现错误，开始处理错误信息");
-            let error_msg: String = if !stdout.is_empty() {
-                str::from_utf8(stdout).unwrap_or_default().into()
-            } else if !stderr.is_empty() {
-                str::from_utf8(stderr).unwrap_or_default().into()
-            } else if let Some(code) = status.code() {
-                format!("验证进程异常退出，退出码: {code}").into()
-            } else {
-                "验证进程被终止".into()
-            };
-
-            logging!(info, Type::Validate, "-------- 验证结束 --------");
-            Ok((false, error_msg)) // 返回错误消息给调用者处理
-        } else {
-            logging!(info, Type::Validate, "验证成功");
-            logging!(info, Type::Validate, "-------- 验证结束 --------");
+        let command = handle::Handle::app_handle().shell().sidecar(clash_core.as_str())?;
+        let command = input::core_command(command.into(), &dirs::app_home_dir()?, None);
+        if input::validate(command, yaml).await? {
             Ok((true, String::new()))
+        } else {
+            logging!(warn, Type::Validate, "内核配置验证失败");
+            Ok((false, "内核配置验证失败，请检查配置内容".into()))
         }
     }
 
-    /// 验证运行时配置
     pub async fn validate_config(&self) -> Result<(bool, String)> {
-        if !self.try_start() {
-            logging!(info, Type::Validate, "验证已在进行中，跳过新的验证请求");
-            return Ok((true, String::new()));
-        }
-        defer! {
-            self.finish();
-        }
-        logging!(info, Type::Validate, "生成临时配置文件用于验证");
-
-        let config_path = Config::generate_file(ConfigType::Check).await?;
-        let config_path = dirs::path_to_str(&config_path)?;
-        Self::validate_config_internal(config_path).await
+        let yaml = Config::runtime_yaml().await?;
+        self.validate_runtime_yaml(&yaml).await
     }
 }
 
@@ -307,23 +260,6 @@ fn has_ext<P: AsRef<std::path::Path>>(path: P, ext: &str) -> bool {
         .and_then(|s| s.to_str())
         .map(|s| s.eq_ignore_ascii_case(ext))
         .unwrap_or(false)
-}
-
-fn contains_any_keyword<'a>(buf: &'a [u8], keywords: &'a [&str]) -> bool {
-    for &kw in keywords {
-        let needle = kw.as_bytes();
-        if needle.is_empty() {
-            continue;
-        }
-        let mut i = 0;
-        while i + needle.len() <= buf.len() {
-            if &buf[i..i + needle.len()] == needle {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    false
 }
 
 singleton!(CoreConfigValidator, CORECONFIGVALIDATOR);

@@ -1,4 +1,6 @@
-use super::{CoreSnapshotKind, SnapshotError, read_snapshot_at, read_with_timeout};
+use super::{
+    CoreSnapshotKind, SnapshotError, exchange, read_snapshot_at, read_with_timeout, reload_config_at, reload_request,
+};
 use serde_json::json;
 use std::{
     future::Future,
@@ -6,7 +8,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
@@ -77,6 +79,61 @@ fn permission_errors_are_sanitized() {
     let error = SnapshotError::from_io(io::Error::new(io::ErrorKind::PermissionDenied, "private socket path"));
     assert_eq!(error, SnapshotError::PermissionDenied);
     assert_eq!(error.to_string(), "core_snapshot:permission_denied");
+}
+
+#[tokio::test]
+async fn reload_rejects_blank_payload_before_connecting() {
+    for yaml in ["", " \r\n\t"] {
+        assert_eq!(
+            reload_config_at("unreachable", yaml).await,
+            Err(SnapshotError::InvalidShape)
+        );
+    }
+}
+
+#[tokio::test]
+async fn reload_sends_only_the_complete_yaml_and_requires_no_content() -> TestResult {
+    let yaml = format!("mode: rule\n# 节点 \"测试\"\n{}", "# test-node\n".repeat(8192));
+    for status in [204, 200, 400, 500] {
+        // Backpressure forces multiple writes; a truncated subscription must not pass.
+        let (client, server) = tokio::io::duplex(1024);
+        let request = reload_request(&yaml)?;
+        let mock = async {
+            let mut server = BufReader::new(server);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                if server.read_line(&mut headers).await? == 0 {
+                    return Err(io::Error::other("missing HTTP headers"));
+                }
+            }
+            assert!(headers.starts_with("PUT /configs?force=true HTTP/1.1\r\n"));
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.contains("\r\ncontent-type: application/json\r\n"));
+            let len = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .and_then(|n| n.parse::<usize>().ok())
+                .ok_or_else(|| io::Error::other("missing length"))?;
+            let mut bytes = vec![0; len];
+            server.read_exact(&mut bytes).await?;
+            let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(body, json!({ "payload": yaml }));
+            let response = if status == 204 {
+                "HTTP/1.1 204 No Content\r\n\r\n".to_owned()
+            } else {
+                format!("HTTP/1.1 {status} Test\r\nConnection: close\r\n\r\nprivate-config-detail")
+            };
+            server.write_all(response.as_bytes()).await
+        };
+        let (result, served) = tokio::join!(exchange(client, request), mock);
+        served?;
+        if status == 204 {
+            assert!(result?.is_empty());
+        } else {
+            assert_eq!(result, Err(SnapshotError::Http));
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -327,5 +384,20 @@ async fn reads_real_mihomo_snapshot() -> TestResult {
     assert!(providers["providers"].is_object());
     let config = read_snapshot_at(&socket, CoreSnapshotKind::Config).await?;
     assert_eq!(config["mode"], "rule");
+
+    // This test runs against the isolated loopback-only smoke fixture.
+    let replacement = "mode: direct\nprofile: {store-selected: false}\nproxies:\n  - {name: updated-node, type: socks5, server: 127.0.0.1, port: 65530}\nrules: [\"MATCH,DIRECT\"]\n";
+    reload_config_at(&socket, replacement).await?;
+    assert_eq!(
+        read_snapshot_at(&socket, CoreSnapshotKind::Config).await?["mode"],
+        "direct"
+    );
+    let updated = read_snapshot_at(&socket, CoreSnapshotKind::Proxies).await?;
+    assert_eq!(updated["proxies"]["updated-node"]["type"], "Socks5");
+    assert!(updated["proxies"].get("test-node").is_none());
+    assert!(updated["proxies"].get("test-group").is_none());
+    assert_eq!(reload_config_at(&socket, "proxies: [").await, Err(SnapshotError::Http));
+    let retained = read_snapshot_at(&socket, CoreSnapshotKind::Proxies).await?;
+    assert_eq!(retained["proxies"]["updated-node"]["type"], "Socks5");
     Ok(())
 }

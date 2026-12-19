@@ -1,7 +1,10 @@
 use super::CmdResult;
-use crate::{cmd::StringifyErr as _, config::Config, core::CoreManager};
-use anyhow::{Context as _, anyhow};
-use clash_verge_logging::{Type, logging_error};
+use crate::{
+    cmd::StringifyErr as _,
+    config::{Config, memory::APPLY_LOCK},
+    core::{CoreManager, handle::Handle},
+};
+use anyhow::anyhow;
 use serde_yaml_ng::Mapping;
 use smartstring::alias::String;
 use std::collections::{HashMap, HashSet};
@@ -15,18 +18,7 @@ pub async fn get_runtime_config() -> CmdResult<Option<Mapping>> {
 /// 获取运行时YAML配置
 #[tauri::command]
 pub async fn get_runtime_yaml() -> CmdResult<String> {
-    let runtime = Config::runtime().await;
-    let runtime = runtime.latest_arc();
-
-    let config = runtime.config.as_ref();
-    config
-        .ok_or_else(|| anyhow!("failed to parse config to yaml file"))
-        .and_then(|config| {
-            serde_yaml_ng::to_string(config)
-                .context("failed to convert config to yaml")
-                .map(|s| s.into())
-        })
-        .stringify_err()
+    Config::runtime_yaml().await.map(Into::into).stringify_err()
 }
 
 /// 获取运行时存在的键
@@ -49,7 +41,7 @@ pub async fn get_runtime_proxy_chain_config(proxy_chain_exit_node: String) -> Cm
     let config = runtime
         .config
         .as_ref()
-        .ok_or_else(|| anyhow!("failed to parse config to yaml file"))
+        .ok_or_else(|| anyhow!("runtime configuration unavailable"))
         .stringify_err()?;
 
     if let Some(serde_yaml_ng::Value::Sequence(proxies)) = config.get("proxies") {
@@ -83,9 +75,8 @@ pub async fn get_runtime_proxy_chain_config(proxy_chain_exit_node: String) -> Cm
         config.insert("proxies".into(), proxies_chain);
 
         serde_yaml_ng::to_string(&config)
-            .context("YAML generation failed")
-            .map(|s| s.into())
-            .stringify_err()
+            .map(Into::into)
+            .map_err(|_| "YAML generation failed".into())
     } else {
         Err("failed to get proxies or proxy-groups".into())
     }
@@ -94,12 +85,17 @@ pub async fn get_runtime_proxy_chain_config(proxy_chain_exit_node: String) -> Cm
 /// 更新运行时链式代理配置
 #[tauri::command]
 pub async fn update_proxy_chain_config_in_runtime(proxy_chain_config: Option<serde_yaml_ng::Value>) -> CmdResult<()> {
-    {
-        let runtime = Config::runtime().await;
-        runtime.edit_draft(|d| d.update_proxy_chain_config(proxy_chain_config));
-        // 我们需要在 CoreManager 中验证并应用配置，这里不应该直接调用 runtime.apply()
+    let _guard = APPLY_LOCK.lock().await;
+    // A queued chain edit may wake after logout. Never reactivate a cleared runtime.
+    if Handle::global().is_exiting() || Config::profiles().await.latest_arc().get_current().is_none() {
+        return Err("没有可更新的线路配置".into());
     }
-    logging_error!(Type::Core, CoreManager::global().apply_generate_config().await);
-
+    Config::runtime()
+        .await
+        .edit_draft(|d| d.update_proxy_chain_config(proxy_chain_config));
+    let (applied, reason) = CoreManager::global().apply_generate_config().await.stringify_err()?;
+    if !applied {
+        return Err(reason);
+    }
     Ok(())
 }

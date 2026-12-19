@@ -41,6 +41,19 @@ export async function getMihomoConfig() {
 	);
 }
 
+// Managed YAML and provider bodies stay in the native process.
+export function loadManagedSubscription(url: string) {
+	return invoke<"ready" | "notice">("load_managed_subscription", { url });
+}
+
+export function hasManagedSubscription() {
+	return invoke<boolean>("has_managed_subscription");
+}
+
+export function clearManagedSubscription() {
+	return invoke<void>("clear_managed_subscription");
+}
+
 export async function copyClashEnv() {
 	return invoke<void>("copy_clash_env");
 }

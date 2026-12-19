@@ -1,17 +1,113 @@
-use super::{CoreManager, RunningMode};
+use super::{CLASH_LOGGER, CoreManager, RunningMode, input};
 use crate::{
-    AsyncHandler,
-    config::{Config, IClashTemp},
-    core::{handle, logger::Logger, manager::CLASH_LOGGER, service},
+    config::Config,
+    core::{handle, service},
     logging,
     utils::dirs,
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result, bail};
+use bluelayer_core_snapshot::{CoreSnapshotKind, read_snapshot_at};
 use clash_verge_logging::Type;
 use compact_str::CompactString;
-use log::Level;
 use scopeguard::defer;
+use std::{sync::Arc, time::Duration};
 use tauri_plugin_shell::ShellExt as _;
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncRead, BufReader},
+    process::Child,
+    sync::oneshot,
+    task::JoinHandle,
+};
+
+/// Keep a single owner for the process. The waiter reaps it on natural exit,
+/// explicit shutdown and when a replacement drops the previous stop sender.
+#[derive(Debug)]
+pub(super) struct Sidecar {
+    stop: oneshot::Sender<()>,
+    finished: JoinHandle<std::io::Result<()>>,
+}
+
+impl Sidecar {
+    fn monitor(mut child: Child, manager: &CoreManager, mode: Arc<RunningMode>) -> Self {
+        let state = Arc::downgrade(&manager.state.load_full());
+        let (stop, stopped) = oneshot::channel();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let finished = tokio::spawn(async move {
+            let wait = async {
+                let status = tokio::select! {
+                    result = child.wait() => result?,
+                    _ = stopped => {
+                        child.start_kill()?;
+                        child.wait().await?
+                    }
+                };
+                logging!(trace, Type::Core, "Sidecar exited: {}", status);
+                Ok(())
+            };
+            let (result, _, _) = tokio::join!(wait, Self::read_logs(stdout), Self::read_logs(stderr));
+            CLASH_LOGGER.clear_logs().await;
+            if let Some(state) = state.upgrade() {
+                // A late exit from an older process must not reset its replacement.
+                let previous = state
+                    .running_mode
+                    .compare_and_swap(&mode, Arc::new(RunningMode::NotRunning));
+                if Arc::ptr_eq(&previous, &mode) && !handle::Handle::global().is_exiting() {
+                    tauri_plugin_clash_verge_sysinfo::set_app_core_mode(
+                        handle::Handle::app_handle(),
+                        RunningMode::NotRunning.to_string(),
+                    );
+                }
+            }
+            result
+        });
+        Self { stop, finished }
+    }
+
+    async fn ready(mut self, endpoint: &str) -> Result<Self> {
+        // Successful delivery alone does not mean Mihomo accepted the document.
+        // Read only the base configuration. No active subscription is required.
+        let check = async {
+            loop {
+                if handle::Handle::global().is_exiting() {
+                    bail!("Application is exiting");
+                }
+                if read_snapshot_at(endpoint, CoreSnapshotKind::Config).await.is_ok() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = &mut self.finished => bail!("Core exited before its controller became ready"),
+            result = tokio::time::timeout(Duration::from_secs(6), check) => result.context("Core controller startup timed out").and_then(|r|r),
+        };
+        if let Err(err) = result {
+            self.stop().await?;
+            return Err(err);
+        }
+        Ok(self)
+    }
+
+    async fn read_logs(stream: Option<impl AsyncRead + Unpin>) {
+        let Some(stream) = stream else { return };
+        // Core output can include proxy details. Keep the UI's in-memory log only.
+        let mut lines = BufReader::new(stream).split(b'\n');
+        while let Ok(Some(line)) = lines.next_segment().await {
+            let line = String::from_utf8_lossy(&line);
+            CLASH_LOGGER
+                .append_log(CompactString::from(line.trim_end_matches('\r')))
+                .await;
+        }
+    }
+
+    async fn stop(self) -> Result<()> {
+        let _ = self.stop.send(());
+        self.finished.await.context("Core monitor failed")??;
+        Ok(())
+    }
+}
 
 impl CoreManager {
     pub async fn get_clash_logs(&self) -> Result<Vec<CompactString>> {
@@ -24,92 +120,43 @@ impl CoreManager {
 
     pub(super) async fn start_core_by_sidecar(&self) -> Result<()> {
         logging!(info, Type::Core, "Starting core in sidecar mode");
-
-        let config_file = Config::generate_file(crate::config::ConfigType::Run).await?;
-        let app_handle = handle::Handle::app_handle();
+        let yaml = Config::runtime_yaml().await?;
         let clash_core = Config::verge().await.latest_arc().get_valid_clash_core();
-        let config_dir = dirs::app_home_dir()?;
-
+        let command = handle::Handle::app_handle().shell().sidecar(clash_core.as_str())?;
+        let path = dirs::ipc_path()?;
         #[cfg(unix)]
-        let previous_mask = unsafe { tauri_plugin_clash_verge_sysinfo::libc::umask(0o007) };
-        let (mut rx, child) = app_handle
-            .shell()
-            .sidecar(clash_core.as_str())?
-            .args([
-                "-d",
-                dirs::path_to_str(&config_dir)?,
-                "-f",
-                dirs::path_to_str(&config_file)?,
-                if cfg!(windows) {
-                    "-ext-ctl-pipe"
-                } else {
-                    "-ext-ctl-unix"
-                },
-                &IClashTemp::guard_external_controller_ipc(),
-            ])
-            .spawn()?;
-        #[cfg(unix)]
-        unsafe {
-            tauri_plugin_clash_verge_sysinfo::libc::umask(previous_mask)
-        };
-
-        let pid = child.pid();
-        logging!(trace, Type::Core, "Sidecar started with PID: {}", pid);
-
+        clash_verge_service_ipc::ensure_ipc_idle(&path).await?;
+        let endpoint = dirs::path_to_str(&path)?;
+        let command = input::core_command(command.into(), &dirs::app_home_dir()?, Some(endpoint));
+        let child = input::spawn_with_config(command, &yaml).await?;
+        logging!(trace, Type::Core, "Sidecar started with PID: {:?}", child.id());
+        let mode = Arc::new(RunningMode::Sidecar);
+        let child = Sidecar::monitor(child, self, Arc::clone(&mode)).ready(endpoint).await?;
+        self.state.load().running_mode.store(mode);
+        if child.stop.is_closed() {
+            self.set_running_mode(RunningMode::NotRunning);
+            bail!("Core exited during startup");
+        }
         self.set_running_child_sidecar(child);
-        self.set_running_mode(RunningMode::Sidecar);
-
-        AsyncHandler::spawn(|| async move {
-            while let Some(event) = rx.recv().await {
-                match event {
-                    tauri_plugin_shell::process::CommandEvent::Stdout(line)
-                    | tauri_plugin_shell::process::CommandEvent::Stderr(line) => {
-                        let message = CompactString::from(&*String::from_utf8_lossy(&line));
-                        Logger::global().writer_sidecar_log(Level::Error, &message);
-                        CLASH_LOGGER.append_log(message).await;
-                    }
-                    tauri_plugin_shell::process::CommandEvent::Terminated(term) => {
-                        let message = if let Some(code) = term.code {
-                            CompactString::from(format!("Process terminated with code: {}", code))
-                        } else if let Some(signal) = term.signal {
-                            CompactString::from(format!("Process terminated by signal: {}", signal))
-                        } else {
-                            CompactString::from("Process terminated")
-                        };
-                        Logger::global().writer_sidecar_log(Level::Info, &message);
-                        CLASH_LOGGER.clear_logs().await;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        });
-
         Ok(())
     }
 
-    pub(super) fn stop_core_by_sidecar(&self) {
+    pub(super) async fn stop_core_by_sidecar(&self) -> Result<()> {
         logging!(info, Type::Core, "Stopping sidecar");
         defer! {
             self.set_running_mode(RunningMode::NotRunning);
         }
         if let Some(child) = self.take_child_sidecar() {
-            let pid = child.pid();
-            let result = child.kill();
-            logging!(
-                trace,
-                Type::Core,
-                "Sidecar stopped (PID: {:?}, Result: {:?})",
-                pid,
-                result
-            );
+            child.stop().await?;
         }
+        Ok(())
     }
 
     pub(super) async fn start_core_by_service(&self) -> Result<()> {
         logging!(info, Type::Core, "Starting core in service mode");
-        let config_file = Config::generate_file(crate::config::ConfigType::Run).await?;
-        service::run_core_by_service(&config_file).await?;
+        let yaml = Config::runtime_yaml().await?;
+        input::require_config(&yaml)?;
+        service::run_core_by_service(&yaml).await?;
         self.set_running_mode(RunningMode::Service);
         Ok(())
     }

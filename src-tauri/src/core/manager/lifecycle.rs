@@ -12,18 +12,32 @@ use tauri_plugin_clash_verge_sysinfo;
 
 impl CoreManager {
     pub async fn start_core(&self) -> Result<()> {
-        self.prepare_startup().await?;
+        let _guard = self.lifecycle.lock().await;
+        if *self.get_running_mode() == RunningMode::Sidecar {
+            return Ok(());
+        }
+        self.start_inner().await
+    }
+
+    async fn start_inner(&self) -> Result<()> {
         defer! {
             self.after_core_process();
         }
 
-        match *self.get_running_mode() {
+        let mode = self.prepare_startup().await;
+        anyhow::ensure!(!Handle::global().is_exiting(), "Application is exiting");
+        match mode {
             RunningMode::Service => self.start_core_by_service().await,
             RunningMode::NotRunning | RunningMode::Sidecar => self.start_core_by_sidecar().await,
         }
     }
 
     pub async fn stop_core(&self) -> Result<()> {
+        let _guard = self.lifecycle.lock().await;
+        self.stop_inner().await
+    }
+
+    async fn stop_inner(&self) -> Result<()> {
         CLASH_LOGGER.clear_logs().await;
         defer! {
             self.after_core_process();
@@ -31,18 +45,16 @@ impl CoreManager {
 
         match *self.get_running_mode() {
             RunningMode::Service => self.stop_core_by_service().await,
-            RunningMode::Sidecar => {
-                self.stop_core_by_sidecar();
-                Ok(())
-            }
+            RunningMode::Sidecar => self.stop_core_by_sidecar().await,
             RunningMode::NotRunning => Ok(()),
         }
     }
 
     pub async fn restart_core(&self) -> Result<()> {
         logging!(info, Type::Core, "Restarting core");
-        self.stop_core().await?;
-        self.start_core().await
+        let _guard = self.lifecycle.lock().await;
+        self.stop_inner().await?;
+        self.start_inner().await
     }
 
     pub async fn change_core(&self, clash_core: &String) -> Result<(), String> {
@@ -62,18 +74,15 @@ impl CoreManager {
         Ok(())
     }
 
-    async fn prepare_startup(&self) -> Result<()> {
+    async fn prepare_startup(&self) -> RunningMode {
         #[cfg(target_os = "windows")]
         self.wait_for_service_if_needed().await;
 
         let value = SERVICE_MANAGER.lock().await.current();
-        let mode = match value {
+        match value {
             ServiceStatus::Ready => RunningMode::Service,
             _ => RunningMode::Sidecar,
-        };
-
-        self.set_running_mode(mode);
-        Ok(())
+        }
     }
 
     fn after_core_process(&self) {

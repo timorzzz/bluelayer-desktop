@@ -1,6 +1,9 @@
-use crate::constants::files::DNS_CONFIG;
 use crate::{config::Config, process::AsyncHandler, utils::dirs};
-use anyhow::Error;
+use crate::{
+    config::IProfiles,
+    constants::files::{CHECK_CONFIG, DNS_CONFIG, RUNTIME_CONFIG},
+};
+use anyhow::{Error, Result, ensure};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use backon::{ConstantBuilder, Retryable as _};
 use clash_verge_logging::{Type, logging};
@@ -8,10 +11,11 @@ use once_cell::sync::OnceCell;
 use reqwest_dav::list_cmd::{ListEntity, ListFile};
 use smartstring::alias::String;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env::{consts::OS, temp_dir},
-    io::Write as _,
-    path::PathBuf,
+    fs::{self as disk, File},
+    io::{Read, Seek, Write},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -188,19 +192,25 @@ impl WebDavClient {
         .await
     }
 
-    pub async fn download(&self, filename: String, storage_path: PathBuf) -> Result<(), Error> {
+    pub async fn download(&self, filename: String) -> Result<Vec<u8>> {
         let client = self.get_client(Operation::Download).await?;
         let path = format!("{}/{}", dirs::BACKUP_DIR, filename);
 
         let fut = async {
-            let response = client.get(path.as_str()).await?;
-            let content = response.bytes().await?;
-            fs::write(&storage_path, &content).await?;
-            Ok::<(), Error>(())
+            // Old archives may contain managed profiles. Never stage the raw ZIP in app data.
+            let mut response = client.get(path.as_str()).await?.error_for_status()?;
+            let mut content = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                ensure!(
+                    chunk.len() <= MAX_BACKUP_BYTES - content.len(),
+                    "WebDAV backup too large"
+                );
+                content.extend_from_slice(&chunk);
+            }
+            Ok::<_, Error>(content)
         };
 
-        timeout(Duration::from_secs(TIMEOUT_DOWNLOAD), fut).await??;
-        Ok(())
+        timeout(Duration::from_secs(TIMEOUT_DOWNLOAD), fut).await?
     }
 
     pub async fn list(&self) -> Result<Vec<ListFile>, Error> {
@@ -231,53 +241,266 @@ impl WebDavClient {
     }
 }
 
-pub async fn create_backup() -> Result<(String, PathBuf), Error> {
+// Limit both the network buffer and total decompressed data held during restore.
+const MAX_BACKUP_BYTES: usize = 512 * 1024 * 1024;
+
+fn safe_profile_file(file: &str) -> bool {
+    !file.is_empty()
+        && !file.contains(['/', '\\', ':', '\0'])
+        && !file.ends_with(['.', ' '])
+        && ![RUNTIME_CONFIG, CHECK_CONFIG, "bluelayer-memory.yaml"]
+            .iter()
+            .any(|name| file.eq_ignore_ascii_case(name))
+}
+
+fn check_profiles_dir(home: &Path) -> Result<()> {
+    match disk::symlink_metadata(home.join("profiles")) {
+        Ok(meta) => ensure!(meta.is_dir(), "Invalid profiles directory"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+/// The same allowlist is applied to automatic/manual backups and historical archives.
+/// Always read the index first. Never scan an entire profiles directory or extract a raw ZIP.
+pub(crate) struct Backup {
+    entries: Vec<(String, Vec<u8>)>,
+}
+
+impl Backup {
+    fn collect(mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<Self> {
+        let index = read(dirs::PROFILE_YAML)?.ok_or_else(|| Error::msg("Missing profiles.yaml"))?;
+        let profiles: IProfiles = serde_yaml_ng::from_slice(&index)?;
+        let reserved: HashSet<_> = profiles
+            .items
+            .iter()
+            .flatten()
+            .filter(|item| IProfiles::is_managed_item(item))
+            .filter_map(|item| item.file.as_deref().map(str::to_lowercase))
+            .collect();
+        let mut snapshot = profiles.disk_snapshot();
+        if let Some(items) = &mut snapshot.items {
+            items.retain(|item| {
+                item.file
+                    .as_deref()
+                    .is_none_or(|file| safe_profile_file(file) && !reserved.contains(&file.to_lowercase()))
+            });
+            if !items.iter().any(|item| item.uid == snapshot.current) {
+                snapshot.current = None;
+            }
+        }
+
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        for file in snapshot.items.iter().flatten().filter_map(|item| item.file.as_deref()) {
+            if seen.insert(file) {
+                let name = format!("profiles/{file}");
+                if let Some(contents) = read(&name)? {
+                    entries.push((name.into(), contents));
+                }
+            }
+        }
+        let clash = read(dirs::CLASH_CONFIG)?.ok_or_else(|| Error::msg("Missing config.yaml"))?;
+        entries.push((dirs::CLASH_CONFIG.into(), clash));
+        let data = read(dirs::VERGE_CONFIG)?.ok_or_else(|| Error::msg("Missing verge.yaml"))?;
+        let mut verge: serde_json::Value = serde_yaml_ng::from_slice(&data)?;
+        let settings = verge.as_object_mut().ok_or_else(|| Error::msg("Invalid verge.yaml"))?;
+        for field in ["webdav_username", "webdav_password", "webdav_url"] {
+            settings.remove(field);
+        }
+        entries.push((
+            dirs::VERGE_CONFIG.into(),
+            serde_yaml_ng::to_string(&verge)?.into_bytes(),
+        ));
+        if let Some(dns) = read(DNS_CONFIG)? {
+            entries.push((DNS_CONFIG.into(), dns));
+        }
+        entries.push((
+            dirs::PROFILE_YAML.into(),
+            serde_yaml_ng::to_string(&snapshot)?.into_bytes(),
+        ));
+        Ok(Self { entries })
+    }
+
+    fn from_directory(home: &Path) -> Result<Self> {
+        check_profiles_dir(home)?;
+        Self::collect(|name| {
+            let path = home.join(name);
+            match disk::symlink_metadata(&path) {
+                Ok(meta) => ensure!(meta.is_file(), "Invalid backup source"),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            }
+            Ok(Some(disk::read(path)?))
+        })
+    }
+
+    pub(crate) fn from_archive(reader: impl Read + Seek) -> Result<Self> {
+        let mut archive = zip::ZipArchive::new(reader)?;
+        let mut remaining = MAX_BACKUP_BYTES;
+        Self::collect(|name| {
+            let file = match archive.by_name(name) {
+                Ok(file) => file,
+                Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            ensure!(file.is_file(), "Invalid entry in backup");
+            ensure!(file.size() <= remaining as u64, "Backup too large");
+            let mut content = Vec::new();
+            file.take(remaining as u64 + 1).read_to_end(&mut content)?;
+            ensure!(content.len() <= remaining, "Backup too large");
+            remaining -= content.len();
+            Ok(Some(content))
+        })
+    }
+
+    fn write_archive(&self, writer: impl Write + Seek) -> Result<()> {
+        let mut zip = zip::ZipWriter::new(writer);
+        let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.add_directory("profiles/", options)?;
+        for (name, contents) in &self.entries {
+            zip.start_file(name.as_str(), options)?;
+            zip.write_all(contents)?;
+        }
+        zip.finish()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_new(&self, path: &Path) -> Result<()> {
+        let file = File::create_new(path)?;
+        if let Err(err) = self.write_archive(file) {
+            let _ = disk::remove_file(path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(&self, home: &Path) -> Result<()> {
+        check_profiles_dir(home)?;
+        for (name, _) in &self.entries {
+            let path = home.join(name.as_str());
+            match disk::symlink_metadata(path) {
+                Ok(meta) => ensure!(meta.is_file(), "Invalid backup destination"),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        disk::create_dir_all(home.join("profiles"))?;
+        for (name, contents) in &self.entries {
+            disk::write(home.join(name.as_str()), contents)?;
+        }
+        Ok(())
+    }
+}
+
+pub async fn create_backup() -> Result<(String, PathBuf)> {
     let now = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let zip_file_name: String = format!("{OS}-backup-{now}.zip").into();
     let zip_path = temp_dir().join(zip_file_name.as_str());
-
-    let value = zip_path.clone();
-    let file = AsyncHandler::spawn_blocking(move || std::fs::File::create(&value)).await??;
-    let mut zip = zip::ZipWriter::new(file);
-    zip.add_directory("profiles/", SimpleFileOptions::default())?;
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-
-    if let Ok(mut entries) = fs::read_dir(dirs::app_profiles_dir()?).await {
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if path.is_file() {
-                let file_name_os = entry.file_name();
-                let file_name = file_name_os
-                    .to_str()
-                    .ok_or_else(|| anyhow::Error::msg("Invalid file name encoding"))?;
-                let backup_path = format!("profiles/{}", file_name);
-                zip.start_file(backup_path, options)?;
-                let file_content = fs::read(&path).await?;
-                zip.write_all(&file_content)?;
-            }
-        }
-    }
-    zip.start_file(dirs::CLASH_CONFIG, options)?;
-    zip.write_all(fs::read(dirs::clash_path()?).await?.as_slice())?;
-
-    let verge_text = fs::read_to_string(dirs::verge_path()?).await?;
-    let mut verge_config: serde_json::Value = serde_yaml_ng::from_str(&verge_text)?;
-    if let Some(obj) = verge_config.as_object_mut() {
-        obj.remove("webdav_username");
-        obj.remove("webdav_password");
-        obj.remove("webdav_url");
-    }
-    zip.start_file(dirs::VERGE_CONFIG, options)?;
-    zip.write_all(serde_yaml_ng::to_string(&verge_config)?.as_bytes())?;
-
-    let dns_config_path = dirs::app_home_dir()?.join(DNS_CONFIG);
-    if dns_config_path.exists() {
-        zip.start_file(DNS_CONFIG, options)?;
-        zip.write_all(fs::read(&dns_config_path).await?.as_slice())?;
-    }
-
-    zip.start_file(dirs::PROFILE_YAML, options)?;
-    zip.write_all(fs::read(dirs::profiles_path()?).await?.as_slice())?;
-    zip.finish()?;
+    let home = dirs::app_home_dir()?;
+    let output = zip_path.clone();
+    AsyncHandler::spawn_blocking(move || Backup::from_directory(&home)?.save_new(&output)).await??;
     Ok((zip_file_name, zip_path))
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const INDEX: &str = r#"
+current: Lold
+items:
+ - { uid: Lold, type: local, file: Lold.yaml, desc: bluelayer-managed-profile, url: hidden-marker }
+ - { uid: bluelayer-memory, type: local, file: virtual.yaml }
+ - { uid: Luser, type: local, file: Luser.yaml, name: Bluelayer }
+ - { uid: Script, type: script, file: Script.js }
+ - { uid: Ralias, type: remote, file: LOLD.yaml }
+ - { uid: Rbad, type: local, file: ../outside.yaml }
+ - { uid: Rrun, type: local, file: clash-verge-check.yaml }
+"#;
+    const FIXTURE: &[(&str, &str)] = &[
+        ("profiles.yaml", INDEX),
+        ("config.yaml", "mixed-port: 24010"),
+        ("verge.yaml", "language: zh\nwebdav_password: hidden-marker"),
+        ("dns_config.yaml", "dns: {}"),
+        ("profiles/Luser.yaml", "my own settings"),
+        ("profiles/Script.js", "my own script"),
+        ("profiles/Lold.yaml", "hidden-marker"),
+        ("profiles/virtual.yaml", "hidden-marker"),
+        ("profiles/Lorphan.yaml", "hidden-marker"),
+        ("profiles/clash-verge-check.yaml", "hidden-marker"),
+        ("clash-verge.yaml", "hidden-marker"),
+        ("clash-verge-check.yaml", "hidden-marker"),
+    ];
+
+    #[test]
+    fn memory_backup_reads_only_indexed_user_files() -> Result<()> {
+        let home = temp_dir().join(nanoid::nanoid!());
+        disk::create_dir(&home)?;
+        let _cleanup = scopeguard::guard(home.clone(), |dir| {
+            let _ = disk::remove_dir_all(dir);
+        });
+        disk::create_dir(home.join("profiles"))?;
+        for &(name, contents) in FIXTURE {
+            disk::write(home.join(name), contents)?;
+        }
+        let data = Backup::from_directory(&home)?;
+        let path = home.join("backup.zip");
+        data.save_new(&path)?;
+        let original = disk::read(&path)?;
+        assert!(data.save_new(&path).is_err());
+        assert_eq!(disk::read(&path)?, original);
+        let mut zip = zip::ZipArchive::new(Cursor::new(original))?;
+        assert_eq!(zip.len(), 7);
+        for i in 0..zip.len() {
+            let mut text = std::string::String::new();
+            zip.by_index(i)?.read_to_string(&mut text)?;
+            assert!(!text.contains("hidden-marker") && !text.contains("bluelayer-memory"));
+        }
+        assert!(home.join("profiles/Lold.yaml").exists());
+        assert!(home.join("profiles/Lorphan.yaml").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn memory_restore_sanitizes_legacy_archives_before_writing() -> Result<()> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, contents) in FIXTURE {
+            zip.start_file(
+                name,
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )?;
+            zip.write_all(contents.as_bytes())?;
+        }
+        let raw = zip.finish()?.into_inner();
+        let home = temp_dir().join(nanoid::nanoid!());
+        disk::create_dir(&home)?;
+        let _cleanup = scopeguard::guard(home.clone(), |dir| {
+            let _ = disk::remove_dir_all(dir);
+        });
+        let original = home.join("old.zip");
+        disk::write(&original, &raw)?;
+        Backup::from_archive(Cursor::new(&raw))?.restore(&home)?;
+        assert_eq!(disk::read(original)?, raw);
+        assert_eq!(
+            disk::read_to_string(home.join("profiles/Luser.yaml"))?,
+            "my own settings"
+        );
+        assert_eq!(disk::read_to_string(home.join("profiles/Script.js"))?, "my own script");
+        assert_eq!(
+            disk::read_to_string(home.join(dirs::CLASH_CONFIG))?,
+            "mixed-port: 24010"
+        );
+        assert_eq!(disk::read_dir(home.join("profiles"))?.count(), 2);
+        assert!(!home.join(RUNTIME_CONFIG).exists() && !home.join(CHECK_CONFIG).exists());
+        let text = disk::read_to_string(home.join(dirs::PROFILE_YAML))?;
+        assert!(!text.contains("hidden-marker"));
+        let index: IProfiles = serde_yaml_ng::from_str(&text)?;
+        assert!(index.current.is_none());
+        assert_eq!(index.items.unwrap_or_default().len(), 2);
+        assert!(!disk::read_to_string(home.join(dirs::VERGE_CONFIG))?.contains("webdav_password"));
+        Ok(())
+    }
 }

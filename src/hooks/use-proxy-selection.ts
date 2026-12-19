@@ -7,6 +7,11 @@ import {
 
 import { useVerge } from '@/hooks/use-verge'
 import { getMihomoProxies, getProfiles, patchProfile, syncTrayProxySelection } from '@/services/cmds'
+import {
+  currentSelectionScope,
+  MANAGED_PROFILE_ID,
+  rememberManagedChoice,
+} from '@/services/managed-selection'
 import { debugLog } from '@/utils/debug'
 
 const cleanupConnections = async (previousProxy: string) => {
@@ -19,7 +24,7 @@ const cleanupConnections = async (previousProxy: string) => {
     if (cleanupPromises.length > 0) {
       await Promise.allSettled(cleanupPromises)
       debugLog(
-        `[ProxySelection] cleaned ${cleanupPromises.length} connections for ${previousProxy}`,
+        `[ProxySelection] cleaned ${cleanupPromises.length} connections`,
       )
     }
   } catch (error) {
@@ -38,6 +43,7 @@ interface ProxyChangeRequest {
   proxyName: string
   previousProxy?: string
   skipConfigSave: boolean
+  scope: ReturnType<typeof currentSelectionScope>
   resolve: (success: boolean) => void
 }
 
@@ -63,12 +69,15 @@ export const useProxySelection = (options: ProxySelectionOptions = {}) => {
   }, [])
 
   const persistSelection = useCallback(
-    async (groupName: string, proxyName: string, skipConfigSave: boolean) => {
-      if (skipConfigSave) return
+    async ({ groupName, proxyName, skipConfigSave, scope }: ProxyChangeRequest) => {
+      if (skipConfigSave || scope !== currentSelectionScope()) return
+      if (scope) await rememberManagedChoice(scope, groupName, proxyName)
       // Merge against the latest profile so another group's choice is not lost.
       const profiles = await getProfiles()
       const current = profiles.items?.find((item) => item.uid === profiles.current)
-      if (!current) return
+      if (!current || scope !== currentSelectionScope()) return
+      // Only the in-memory profile may receive raw managed route choices.
+      if ((current.uid === MANAGED_PROFILE_ID) !== Boolean(scope)) return
 
       const selected = current.selected ? [...current.selected] : []
       const index = selected.findIndex((item) => item.name === groupName)
@@ -86,17 +95,18 @@ export const useProxySelection = (options: ProxySelectionOptions = {}) => {
 
   const executeChange = useCallback(
     async (request: ProxyChangeRequest) => {
-      const { groupName, proxyName, previousProxy, skipConfigSave } = request
-      debugLog(`[ProxySelection] switching ${groupName} -> ${proxyName}`)
+      const { groupName, proxyName, previousProxy, scope } = request
+      if (scope !== currentSelectionScope()) return false
 
       try {
         await selectNodeForGroup(groupName, proxyName)
         const confirmed = await getMihomoProxies()
+        if (scope !== currentSelectionScope()) return false
         if (confirmed.proxies[groupName]?.now !== proxyName) {
           throw new Error('内核未确认线路切换，请刷新后重试')
         }
         try {
-          await persistSelection(groupName, proxyName, skipConfigSave)
+          await persistSelection(request)
         } catch (error) {
           onError?.(error)
         }
@@ -112,10 +122,7 @@ export const useProxySelection = (options: ProxySelectionOptions = {}) => {
         }
         return true
       } catch (error) {
-        console.error(
-          `[ProxySelection] failed to switch ${groupName} -> ${proxyName}`,
-          error,
-        )
+        console.error('[ProxySelection] failed to switch route')
 
         onError?.(error)
         return false
@@ -160,6 +167,7 @@ export const useProxySelection = (options: ProxySelectionOptions = {}) => {
         proxyName,
         previousProxy,
         skipConfigSave,
+        scope: currentSelectionScope(),
         resolve,
       }
       void flushChangeQueue()

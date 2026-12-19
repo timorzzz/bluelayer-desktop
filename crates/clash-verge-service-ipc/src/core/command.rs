@@ -14,6 +14,8 @@ pub enum IpcCommand {
 
     #[strum(serialize = "/clash/start")]
     StartClash,
+    #[strum(serialize = "/clash/runtime")]
+    SyncRuntime,
     #[strum(serialize = "/clash/stop")]
     StopClash,
     #[strum(serialize = "/writer")]

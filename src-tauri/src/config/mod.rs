@@ -2,6 +2,8 @@ mod clash;
 #[allow(clippy::module_inception)]
 mod config;
 mod encrypt;
+pub(crate) mod memory;
+pub(crate) mod memory_providers;
 mod prfitem;
 pub mod profiles;
 pub mod runtime;

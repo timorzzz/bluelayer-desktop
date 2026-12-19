@@ -1,32 +1,37 @@
-use super::CoreManager;
+use super::{CoreManager, RunningMode};
 use crate::{
-    config::{Config, ConfigType, runtime::IRuntime},
+    config::{
+        Config,
+        memory::{APPLY_LOCK, protect_runtime},
+        runtime::IRuntime,
+    },
     constants::timing,
-    core::{handle, validate::CoreConfigValidator},
-    utils::{dirs, help},
+    core::{handle, service, validate::CoreConfigValidator},
+    utils::dirs,
 };
 use anyhow::{Result, anyhow};
+use bluelayer_core_snapshot::{CoreSnapshotKind, read_snapshot_at, reload_config_at};
 use clash_verge_logging::{Type, logging};
+use serde_yaml_ng::{Mapping, Value};
 use smartstring::alias::String;
-use std::{collections::HashSet, path::PathBuf, time::Instant};
-use tauri_plugin_mihomo::Error as MihomoError;
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 impl CoreManager {
     pub async fn use_default_config(&self, error_key: &str, error_msg: &str) -> Result<()> {
-        use crate::constants::files::RUNTIME_CONFIG;
-
-        let runtime_path = dirs::app_home_dir()?.join(RUNTIME_CONFIG);
-        let clash_config = &Config::clash().await.latest_arc().0;
+        let mut clash_config = Config::clash().await.latest_arc().0.clone();
+        protect_runtime(&mut clash_config);
 
         Config::runtime().await.edit_draft(|d| {
             *d = IRuntime {
-                config: Some(clash_config.to_owned()),
+                config: Some(clash_config),
                 exists_keys: HashSet::new(),
                 chain_logs: Default::default(),
             }
         });
 
-        help::save_yaml(&runtime_path, &clash_config, Some("# Clash Verge Runtime")).await?;
         handle::Handle::notice_message(error_key, error_msg);
         Ok(())
     }
@@ -67,59 +72,177 @@ impl CoreManager {
     }
 
     async fn perform_config_update(&self) -> Result<(bool, String)> {
+        let _guard = APPLY_LOCK.lock().await;
+        anyhow::ensure!(!handle::Handle::global().is_exiting(), "application is exiting");
         Config::generate().await?;
         self.apply_generate_config().await
     }
 
+    /// The caller holds APPLY_LOCK from the first draft edit through this commit.
     pub async fn apply_generate_config(&self) -> Result<(bool, String)> {
-        match CoreConfigValidator::global().validate_config().await {
-            Ok((true, _)) => {
-                let run_path = Config::generate_file(ConfigType::Run).await?;
-                self.apply_config(run_path).await?;
-                Ok((true, String::new()))
-            }
-            Ok((false, error_msg)) => {
-                Config::runtime().await.discard();
-                Ok((false, error_msg))
-            }
-            Err(e) => {
-                Config::runtime().await.discard();
-                Err(e)
-            }
+        let result = self.validate_and_apply().await;
+        let runtime = Config::runtime().await;
+        if matches!(&result, Ok((true, _))) {
+            runtime.apply();
+        } else {
+            runtime.discard();
         }
+        result
     }
 
-    async fn apply_config(&self, path: PathBuf) -> Result<()> {
-        let path = dirs::path_to_str(&path)?;
-        match self.reload_config(path).await {
-            Ok(_) => {
-                Config::runtime().await.apply();
-                logging!(info, Type::Core, "Configuration applied");
-                Ok(())
-            }
-            Err(err) => {
-                logging!(
-                    warn,
-                    Type::Core,
-                    "Failed to apply configuration by mihomo api, restart core to apply it, error msg: {err}"
-                );
-                match self.restart_core().await {
-                    Ok(_) => {
-                        Config::runtime().await.apply();
-                        logging!(info, Type::Core, "Configuration applied after restart");
-                        Ok(())
-                    }
-                    Err(err) => {
-                        logging!(error, Type::Core, "Failed to restart core: {}", err);
-                        Config::runtime().await.discard();
-                        Err(anyhow!("Failed to apply config: {}", err))
-                    }
+    async fn validate_and_apply(&self) -> Result<(bool, String)> {
+        let yaml = Config::runtime_yaml().await?;
+        anyhow::ensure!(!yaml.trim().is_empty(), "Empty runtime configuration");
+        let (valid, reason) = CoreConfigValidator::global().validate_runtime_yaml(&yaml).await?;
+        if !valid {
+            return Ok((false, reason));
+        }
+
+        let runtime = Config::runtime().await.latest_arc();
+        let config = runtime
+            .config
+            .as_ref()
+            .ok_or_else(|| anyhow!("Missing runtime configuration"))?;
+        let path = dirs::ipc_path().map_err(|_| anyhow!("Core IPC unavailable"))?;
+        let socket = path.to_string_lossy();
+        if self.reload_config(&socket, &yaml, config).await.is_err() {
+            anyhow::ensure!(!handle::Handle::global().is_exiting(), "application is exiting");
+            logging!(
+                warn,
+                Type::Core,
+                "Runtime reload failed, restarting core with in-memory configuration"
+            );
+            if self.restart_and_confirm(&socket, config).await.is_err() {
+                // Both a rejected PUT and an unconfirmed restart may have left
+                // the controller running a partial configuration. Restore the
+                // committed runtime, never a draft or the just-rejected bytes.
+                let runtime = Config::runtime().await;
+                runtime.discard();
+                if let Some(previous) = runtime.data_arc().config.as_ref()
+                    && !handle::Handle::global().is_exiting()
+                    && self.restart_and_confirm(&socket, previous).await.is_err()
+                {
+                    logging!(error, Type::Core, "Could not restore previous core configuration");
                 }
+                return Err(anyhow!("Core configuration could not be applied"));
             }
         }
+        logging!(info, Type::Core, "Runtime configuration verified");
+        Ok((true, String::new()))
     }
 
-    async fn reload_config(&self, path: &str) -> Result<(), MihomoError> {
-        handle::Handle::mihomo().await.reload_config(true, path).await
+    async fn reload_config(&self, socket: &str, yaml: &str, config: &Mapping) -> Result<()> {
+        reload_config_at(socket, yaml).await?;
+        confirm_runtime(socket, config, Duration::from_secs(3)).await?;
+        if *self.get_running_mode() == RunningMode::Service {
+            service::sync_service_runtime(yaml).await?;
+        }
+        Ok(())
+    }
+
+    async fn restart_and_confirm(&self, socket: &str, config: &Mapping) -> Result<()> {
+        self.restart_core().await?;
+        // A spawned process may still be booting or may have exited without applying the draft.
+        confirm_runtime(socket, config, Duration::from_secs(10)).await
+    }
+}
+
+async fn confirm_runtime(socket: &str, expected: &Mapping, timeout: Duration) -> Result<()> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            if let Ok(general) = read_snapshot_at(socket, CoreSnapshotKind::Config).await
+                && let Ok(routes) = read_snapshot_at(socket, CoreSnapshotKind::Proxies).await
+                && runtime_matches(expected, &general, &routes)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("Core runtime confirmation failed"))
+}
+
+fn runtime_matches(expected: &Mapping, general: &serde_json::Value, routes: &serde_json::Value) -> bool {
+    let mode = expected.get("mode").and_then(Value::as_str).unwrap_or("rule");
+    if !general["mode"]
+        .as_str()
+        .is_some_and(|live| live.eq_ignore_ascii_case(mode))
+    {
+        return false;
+    }
+    for key in ["mixed-port", "port", "socks-port", "redir-port", "tproxy-port"] {
+        let port = expected.get(key).and_then(Value::as_u64).unwrap_or(0);
+        if general[key].as_u64() != Some(port) {
+            return false;
+        }
+    }
+    if let Some(enabled) = expected
+        .get("tun")
+        .and_then(|tun| tun.get("enable"))
+        .and_then(Value::as_bool)
+        && general["tun"]["enable"].as_bool() != Some(enabled)
+    {
+        return false;
+    }
+
+    // The controller may answer before routes have been replaced. Require the
+    // configured set, including its removals when logging out or changing users.
+    let Some(proxies) = routes["proxies"].as_object() else {
+        return false;
+    };
+    let names = ["proxies", "proxy-groups"]
+        .into_iter()
+        .filter_map(|key| expected.get(key).and_then(Value::as_sequence))
+        .flatten()
+        .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+        .collect::<HashSet<_>>();
+    names.iter().all(|name| proxies.contains_key(*name))
+        && proxies.keys().all(|name| {
+            names.contains(name.as_str())
+                || matches!(
+                    name.as_str(),
+                    "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE"
+                )
+        })
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::runtime_matches;
+    use serde_json::json;
+    use serde_yaml_ng::Mapping;
+
+    #[test]
+    fn checks_ports_mode_tun_and_complete_routes_before_commit() -> anyhow::Result<()> {
+        let draft: Mapping = serde_yaml_ng::from_str(
+            "mode: Rule\nmixed-port: 17897\ntun: {enable: true}\nproxies: [{name: node}]\nproxy-groups: [{name: group}]",
+        )?;
+        let general = json!({"mode":"rule","mixed-port":17897,"port":0,"socks-port":0,"redir-port":0,"tproxy-port":0,
+            "tun":{"enable":true}});
+        let routes = json!({"proxies":{"GLOBAL":{},"DIRECT":{},"PASS-RULE":{},"node":{},"group":{}}});
+        assert!(runtime_matches(&draft, &general, &routes));
+        for (key, wrong) in [
+            ("mode", json!("global")),
+            ("mixed-port", json!(7890)),
+            ("socks-port", json!(1080)),
+            ("tun", json!({"enable":false})),
+        ] {
+            let mut stale = general.clone();
+            stale[key] = wrong;
+            assert!(!runtime_matches(&draft, &stale, &routes));
+        }
+        for missing in ["node", "group"] {
+            let mut partial = routes.clone();
+            if let Some(proxies) = partial["proxies"].as_object_mut() {
+                proxies.remove(missing);
+            }
+            assert!(!runtime_matches(&draft, &general, &partial));
+        }
+        let cleared: Mapping = serde_yaml_ng::from_str("mode: rule\nmixed-port: 17897")?;
+        assert!(!runtime_matches(&cleared, &general, &routes));
+        let empty = json!({"proxies":{"GLOBAL":{}, "DIRECT":{}, "PASS-RULE":{}, "COMPATIBLE":{}}});
+        assert!(runtime_matches(&cleared, &general, &empty));
+        Ok(())
     }
 }

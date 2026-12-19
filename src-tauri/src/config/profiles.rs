@@ -19,6 +19,9 @@ pub struct IProfiles {
 
     /// profile list
     pub items: Option<Vec<PrfItem>>,
+    // A single snapshot binds virtual metadata to the corresponding mapping even during rollback.
+    #[serde(skip)]
+    pub(crate) memory: Option<super::memory::Subscription>,
 }
 
 pub struct IProfilePreview<'a> {
@@ -51,6 +54,9 @@ impl IProfiles {
     }
 
     pub async fn new() -> Self {
+        if let Ok(root) = dirs::app_home_dir() {
+            super::memory::remove_legacy_runtime(&root).await;
+        }
         let path = match dirs::profiles_path() {
             Ok(p) => p,
             Err(err) => {
@@ -61,6 +67,12 @@ impl IProfiles {
 
         match help::read_yaml::<Self>(&path).await {
             Ok(mut profiles) => {
+                if let Ok(dir) = dirs::app_profiles_dir()
+                    && profiles.migrate_managed(&dir).await
+                    && profiles.save_file().await.is_err()
+                {
+                    logging!(warn, Type::Config, "Failed to save migrated profile index");
+                }
                 let items = profiles.items.get_or_insert_with(Vec::new);
                 for item in items.iter_mut() {
                     if item.uid.is_none() {
@@ -77,7 +89,12 @@ impl IProfiles {
     }
 
     pub async fn save_file(&self) -> Result<()> {
-        help::save_yaml(&dirs::profiles_path()?, self, Some("# Profiles Config for Clash Verge")).await
+        help::save_yaml(
+            &dirs::profiles_path()?,
+            &self.disk_snapshot(),
+            Some("# Profiles Config for Clash Verge"),
+        )
+        .await
     }
 
     /// 只修改current，valid和chain
@@ -126,6 +143,9 @@ impl IProfiles {
     /// if the file_data is some
     /// then should save the data to file
     pub async fn append_item(&mut self, item: &mut PrfItem) -> Result<()> {
+        if Self::is_managed_item(item) {
+            bail!("managed subscriptions require memory activation");
+        }
         let uid = &item.uid;
         if uid.is_none() {
             bail!("the uid should not be null");
@@ -191,6 +211,15 @@ impl IProfiles {
 
     /// update the item value
     pub async fn patch_item(&mut self, uid: &String, item: &PrfItem) -> Result<()> {
+        if uid.as_str() == super::memory::UID {
+            let current = self
+                .items
+                .as_mut()
+                .and_then(|v| v.iter_mut().find(|i| i.uid.as_ref() == Some(uid)))
+                .ok_or_else(|| anyhow::anyhow!("managed subscription unavailable"))?;
+            patch!(current, item, selected);
+            return Ok(());
+        }
         let mut items = self.items.take().unwrap_or_default();
 
         for each in items.iter_mut() {
@@ -221,8 +250,9 @@ impl IProfiles {
             self.items = Some(vec![]);
         }
 
-        // find the item
-        let _ = self.get_item(uid)?;
+        if Self::is_managed_item(self.get_item(uid)?) || Self::is_managed_item(item) {
+            bail!("managed subscriptions cannot be written to a file");
+        }
 
         if let Some(items) = self.items.as_mut() {
             let some_uid = Some(uid.clone());
@@ -261,6 +291,9 @@ impl IProfiles {
     /// delete item
     /// if delete the current then return true
     pub async fn delete_item(&mut self, uid: &String) -> Result<bool> {
+        if uid.as_str() == super::memory::UID {
+            bail!("use managed subscription reset");
+        }
         let current = self.current.as_ref().unwrap_or(uid);
         let current = current.clone();
         let delete_uids = {
@@ -309,6 +342,13 @@ impl IProfiles {
 
     /// 获取current指向的订阅内容
     pub async fn current_mapping(&self) -> Result<Mapping> {
+        if self.current.as_deref() == Some(super::memory::UID) {
+            return self
+                .memory
+                .as_ref()
+                .map(|m| m.mapping().clone())
+                .ok_or_else(|| anyhow::anyhow!("managed subscription unavailable"));
+        }
         match (self.current.as_ref(), self.items.as_ref()) {
             (Some(current), Some(items)) => {
                 if let Some(item) = items.iter().find(|e| e.uid.as_ref() == Some(current)) {

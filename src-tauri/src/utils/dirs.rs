@@ -234,17 +234,25 @@ pub fn ensure_mihomo_safe_dir() -> Option<PathBuf> {
 
 #[cfg(unix)]
 pub fn ipc_path() -> Result<PathBuf> {
-    let namespace = app_namespace();
-    let path = ensure_mihomo_safe_dir()
-        .map(|base_dir| base_dir.join(namespace.clone()).join("mihomo.sock"))
-        .or_else(|| app_home_dir().ok().map(|dir| dir.join(namespace).join("mihomo.sock")))
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let base = ensure_mihomo_safe_dir()
+        .or_else(|| app_home_dir().ok())
         .ok_or_else(|| anyhow::anyhow!("Failed to determine ipc path"))?;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let uid = unsafe { tauri_plugin_clash_verge_sysinfo::libc::geteuid() };
+    let private = base.join(format!("{}-{uid}", app_namespace()));
+    // Mihomo chooses the permissions of the socket itself. Keep it inside a
+    // private directory that only this desktop account and its helper can access.
+    if let Err(err) = fs::DirBuilder::new().mode(0o700).create(&private)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(err.into());
     }
-
-    Ok(path)
+    let meta = fs::symlink_metadata(&private)?;
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "Invalid IPC directory"
+    );
+    Ok(private.join("mihomo.sock"))
 }
 
 #[cfg(target_os = "windows")]

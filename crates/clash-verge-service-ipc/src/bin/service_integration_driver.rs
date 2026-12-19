@@ -1,8 +1,6 @@
 #![cfg(feature = "client")]
 
-use clash_verge_service_ipc::{
-    ClashConfig, CoreConfig, WriterConfig, connect, start_clash, stop_clash, stop_ipc_server,
-};
+use clash_verge_service_ipc::{ClashConfig, CoreConfig, WriterConfig, connect, start_clash, stop_clash};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -32,6 +30,7 @@ async fn start_flow() -> anyhow::Result<()> {
     let config = ClashConfig {
         core_config: CoreConfig {
             core_path: mock_binary_path()?,
+            config_yaml: "mode: rule\n".to_string(),
             ..Default::default()
         },
         log_config: WriterConfig::default(),
@@ -42,7 +41,7 @@ async fn start_flow() -> anyhow::Result<()> {
 
 async fn stop_flow() -> anyhow::Result<()> {
     let _ = stop_clash().await;
-    let _ = stop_ipc_server().await;
+
     Ok(())
 }
 
