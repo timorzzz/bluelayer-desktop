@@ -102,6 +102,9 @@ jobs:
       - name: Verify memory configuration and panel behavior
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="node $(cygpath -am scripts/windows-test-manifest.mjs)"
+          fi
           cargo test --locked --target "$BLUELAYER_BUILD_TARGET" -p bluelayer --no-default-features --lib -- memory core::manager::input::tests cmd::panel::tests
       - name: Save compilation cache for subsequent source checks
         if: ${{ !cancelled() && steps.native.outcome != 'skipped' && steps.rust_cache.outputs.cache-hit != 'true' && steps.rust_cache.outputs.cache-primary-key != '' }}
