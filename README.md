@@ -1,19 +1,24 @@
 # Bluelayer 桌面客户端
 
-Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前维护基线为 `v1.0.7-beta.4`，三个平台均已由维护者确认运行稳定。
+Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前测试版为 `v1.0.7-beta.5`。上一版 `v1.0.7-beta.4` 已由维护者确认在三个平台运行稳定。
 
-## 安装包
+## 1.0.7-beta.5 测试安装包
 
-从[本版本的 Releases 页面](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.4)下载。私有仓库需要使用有访问权限的 GitHub 账号登录。
+本版修复了个人中心端口显示，增加了余额充值、购买套餐、联系客服、邀请返利的网页加载提示。请从[测试版 Releases 页面](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.5)下载。私有仓库需要使用有访问权限的 GitHub 账号登录。
 
 | 平台 | 选择的安装包 |
 | --- | --- |
-| Windows x64 | `Bluelayer_1.0.7-beta.4_x64-setup.exe` |
-| macOS Apple 芯片 | `Bluelayer_1.0.7-beta.4_arm64.dmg` |
-| macOS Intel | `Bluelayer_1.0.7-beta.4_x86_64.dmg` |
-| Ubuntu amd64 | `Bluelayer_1.0.7-beta.4-1ubuntu22.04.1_amd64.deb` |
+| Windows x64 普通版 | `Bluelayer_1.0.7-beta.5_x64-setup.exe` |
+| Windows x64 内置 WebView2 版 | `Bluelayer_1.0.7-beta.5_x64_fixed_webview2-setup.exe` |
+| macOS Apple 芯片 | `Bluelayer_1.0.7-beta.5_arm64.dmg` |
+| macOS Intel | `Bluelayer_1.0.7-beta.5_x86_64.dmg` |
+| Ubuntu amd64 | `Bluelayer_1.0.7-beta.5-1ubuntu22.04.1_amd64.deb` |
 
-Ubuntu 包以 22.04 的 glibc 2.35 为构建基线。在安装包所在目录运行 `sudo apt install ./Bluelayer_1.0.7-beta.4-1ubuntu22.04.1_amd64.deb`。两个 DMG 均为本地测试签名。四个文件的 SHA-256 见[校验清单](docs/SHA256SUMS-1.0.7-beta.4.txt)。
+Windows 两个安装包任选其一。普通版使用系统 WebView2，如本机缺少运行时，可能需要联网安装。内置版自带 WebView2 133.0.3065.92 x64。
+
+Ubuntu 包以 22.04 的 glibc 2.35 为构建基线。在安装包所在目录运行 `sudo apt install ./Bluelayer_1.0.7-beta.5-1ubuntu22.04.1_amd64.deb`。两个 DMG 均为本地测试签名，未经 Apple 公证。
+
+五个文件的 SHA-256 见[校验清单](docs/SHA256SUMS-1.0.7-beta.5.txt)。[上一版 beta.4 安装包](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.4)继续保留。
 
 ## 开发与打包
 
