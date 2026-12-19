@@ -13,7 +13,7 @@ use scopeguard::defer;
 use std::{sync::Arc, time::Duration};
 use tauri_plugin_shell::ShellExt as _;
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncRead, BufReader},
+    io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader},
     process::Child,
     sync::oneshot,
     task::JoinHandle,
@@ -45,7 +45,13 @@ impl Sidecar {
                 logging!(trace, Type::Core, "Sidecar exited: {}", status);
                 Ok(())
             };
-            let (result, _, _) = tokio::join!(wait, Self::read_logs(stdout), Self::read_logs(stderr));
+            // A descendant may inherit either pipe. Stop both readers with the
+            // core rather than letting an open descriptor block logout forever.
+            tokio::pin!(wait);
+            let result = tokio::select! {
+                status = &mut wait => status,
+                _ = async { tokio::join!(Self::read_logs(stdout), Self::read_logs(stderr)); } => wait.await,
+            };
             CLASH_LOGGER.clear_logs().await;
             if let Some(state) = state.upgrade() {
                 // A late exit from an older process must not reset its replacement.
@@ -93,11 +99,17 @@ impl Sidecar {
     async fn read_logs(stream: Option<impl AsyncRead + Unpin>) {
         let Some(stream) = stream else { return };
         // Core output can include proxy details. Keep the UI's in-memory log only.
-        let mut lines = BufReader::new(stream).split(b'\n');
-        while let Ok(Some(line)) = lines.next_segment().await {
-            let line = String::from_utf8_lossy(&line);
+        let mut reader = BufReader::new(stream);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            match (&mut reader).take(16 * 1024).read_until(b'\n', &mut bytes).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = String::from_utf8_lossy(&bytes);
             CLASH_LOGGER
-                .append_log(CompactString::from(line.trim_end_matches('\r')))
+                .append_log(CompactString::from(line.trim_end_matches(['\r', '\n'])))
                 .await;
         }
     }

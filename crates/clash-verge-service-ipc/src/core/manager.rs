@@ -9,9 +9,13 @@ use once_cell::sync::Lazy;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
-use tokio::{process::Child, sync::Mutex, task::JoinHandle};
+use tokio::{
+    process::Child,
+    sync::Mutex,
+    task::{JoinHandle, JoinSet},
+};
 use tracing::{error, info, warn};
 
 #[derive(Debug)]
@@ -84,6 +88,7 @@ fn backoff_delay(attempt: u32, max: Duration) -> Duration {
 
 pub struct CoreManager {
     running_child: Arc<Mutex<Option<Child>>>,
+    log_readers: Arc<Mutex<JoinSet<()>>>,
     running_config: Arc<Mutex<Option<RestartConfig>>>,
     core_start_time: Arc<Mutex<Option<Instant>>>,
     watchdog_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -93,6 +98,7 @@ impl CoreManager {
     fn new() -> Self {
         CoreManager {
             running_child: Arc::new(Mutex::new(None)),
+            log_readers: Arc::new(Mutex::new(JoinSet::new())),
             running_config: Arc::new(Mutex::new(None)),
             core_start_time: Arc::new(Mutex::new(None)),
             watchdog_handle: Arc::new(Mutex::new(None)),
@@ -108,7 +114,7 @@ impl CoreManager {
         // back a previous account after a new start or explicit stop.
         self.stop_core().await?;
         set_or_update_writer(&config.log_config).await?;
-        let child = spawn_core(&config).await?;
+        let child = spawn_core(&config, &self.log_readers).await?;
         *self.running_child.lock().await = Some(child);
         *self.core_start_time.lock().await = Some(Instant::now());
         *self.running_config.lock().await = Some(RestartConfig {
@@ -130,18 +136,22 @@ impl CoreManager {
         self.stop_watchdog().await;
         self.running_config.lock().await.take();
         *self.core_start_time.lock().await = None;
+        // Cancel and join both readers before clearing the account's history.
+        // A descendant can inherit either pipe, so do not wait for EOF here.
+        self.log_readers.lock().await.shutdown().await;
+        LOGGER_MANAGER.clear_logs().await;
         if let Some(mut child) = self.running_child.lock().await.take() {
             // Reap the previous process before replacing its IPC endpoint.
             if child.try_wait()?.is_none() {
                 child.kill().await?;
             }
         }
-        LOGGER_MANAGER.clear_logs().await;
         Ok(())
     }
 
     async fn start_watchdog(&self) {
         let child_arc = Arc::clone(&self.running_child);
+        let log_readers = Arc::clone(&self.log_readers);
         let config_arc = Arc::clone(&self.running_config);
         let start_time_arc = Arc::clone(&self.core_start_time);
         let watchdog_config = WatchdogConfig::default();
@@ -186,6 +196,7 @@ impl CoreManager {
 
                             child_lock.take();
                             drop(child_lock);
+                            log_readers.lock().await.shutdown().await;
 
                             let now = Instant::now();
                             restart_timestamps.retain(|t| now.duration_since(*t) < watchdog_config.restart_window);
@@ -212,7 +223,7 @@ impl CoreManager {
                             let mut config_guard = config_arc.lock().await;
                             if let Some(saved) = config_guard.as_mut() {
                                 saved.restarted = true;
-                                match spawn_core(&saved.config).await {
+                                match spawn_core(&saved.config, &log_readers).await {
                                     Ok(new_child) => {
                                         *child_arc.lock().await = Some(new_child);
                                         *start_time_arc.lock().await = Some(Instant::now());
@@ -255,7 +266,25 @@ impl CoreManager {
     }
 }
 
-async fn spawn_core(config: &ClashConfig) -> Result<Child> {
+async fn read_core_logs(stream: impl AsyncRead + Unpin) {
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    loop {
+        // Bound individual entries even for malformed output with no newline.
+        line.clear();
+        match (&mut reader).take(16 * 1024).read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&line);
+                LOGGER_MANAGER
+                    .append_log(CompactString::from(text.trim_end_matches(['\r', '\n'])))
+                    .await;
+            }
+        }
+    }
+}
+
+async fn spawn_core(config: &ClashConfig, log_readers: &Mutex<JoinSet<()>>) -> Result<Child> {
     let core = &config.core_config;
     anyhow::ensure!(!core.config_yaml.trim().is_empty(), "Empty runtime configuration");
     // Mihomo replaces its own Unix endpoint on startup. Never let it replace
@@ -281,8 +310,8 @@ async fn spawn_core(config: &ClashConfig) -> Result<Child> {
         .stdin(Stdio::piped())
         // Mihomo may print YAML fragments, URLs or credentials on parse errors.
         // Persist only known service lifecycle events, never raw child output.
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     #[cfg(unix)]
@@ -293,13 +322,21 @@ async fn spawn_core(config: &ClashConfig) -> Result<Child> {
         });
     }
 
+    let mut readers = log_readers.lock().await;
     let mut child = command.spawn()?;
+    // Drain both pipes before writing stdin to avoid blocking on verbose startup.
+    let stdout = child.stdout.take().ok_or_else(|| anyhow!("Missing core stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| anyhow!("Missing core stderr"))?;
     let stdin = child.stdin.as_mut().ok_or_else(|| anyhow!("Missing core stdin"))?;
+    readers.spawn(read_core_logs(stdout));
+    readers.spawn(read_core_logs(stderr));
     let write = tokio::time::timeout(Duration::from_secs(10), stdin.write_all(core.config_yaml.as_bytes())).await;
     if !matches!(write, Ok(Ok(()))) {
         // Keep stdin open until termination, so a partial payload cannot be
         // accepted as a complete configuration (or load the default file).
         let _ = child.kill().await;
+        readers.shutdown().await;
+        LOGGER_MANAGER.clear_logs().await;
         return Err(anyhow!("Core configuration transfer failed"));
     }
     drop(child.stdin.take()); // Mihomo reads until EOF, including for '-t'.
@@ -330,6 +367,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn memory_watchdog_replaces_only_nonempty_yaml_and_clears_on_stop() -> Result<()> {
         let manager = CoreManager::new();
         assert!(manager.start_core(ClashConfig::default()).await.is_err());
@@ -359,6 +397,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial]
     async fn memory_service_stdin_eof_and_watchdog_replay() -> Result<()> {
         use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -381,7 +420,8 @@ set -eu
 [ "$5" = -ext-ctl-unix ] || exit 12
 [ -z "${CLASH_CONFIG_FILE-}${CLASH_CONFIG_STRING-}" ] || exit 13
 yaml=$(cat)
-echo "$yaml" >&2
+printf 'in-memory-out %s\r\n' "$yaml"
+printf 'in-memory-err %s\n' "$yaml" >&2
 case "$yaml" in
     "mode: rule") touch "$2/first"; exit 17 ;;
     "mode: global") touch "$2/second"; exec sleep 30 ;;
@@ -400,7 +440,20 @@ esac
         manager.start_core(config).await?;
         manager.sync_runtime("mode: global\n".into()).await?;
         let result = tokio::time::timeout(Duration::from_secs(12), async {
-            while !dir.join("second").exists() {
+            loop {
+                let history = LOGGER_MANAGER.get_logs().await;
+                if dir.join("second").exists()
+                    && [
+                        "in-memory-out mode: rule",
+                        "in-memory-err mode: rule",
+                        "in-memory-out mode: global",
+                        "in-memory-err mode: global",
+                    ]
+                    .iter()
+                    .all(|expected| history.iter().any(|line| line.as_str() == *expected))
+                {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
@@ -408,13 +461,17 @@ esac
         manager.stop_core().await?;
         result?;
         assert!(dir.join("first").is_file());
+        assert!(manager.log_readers.lock().await.is_empty());
+        assert!(LOGGER_MANAGER.get_logs().await.is_empty());
         assert!(manager.watchdog_handle.lock().await.is_none());
         assert!(manager.running_config.lock().await.is_none());
         assert!(manager.running_child.lock().await.is_none());
         for entry in std::fs::read_dir(&dir)? {
             let path = entry?.path();
             if path != program {
-                assert!(!std::fs::read_to_string(path)?.contains("mode:"));
+                let contents = std::fs::read_to_string(path)?;
+                assert!(!contents.contains("mode:"));
+                assert!(!contents.contains("in-memory-"));
             }
         }
         Ok(())
