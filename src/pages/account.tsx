@@ -18,6 +18,7 @@ import { BasePage } from '@/components/base'
 import { useVerge } from '@/hooks/use-verge'
 import { useAppData } from '@/providers/app-data-context'
 import { logoutBluelayer, useBluelayerState } from '@/services/bluelayer'
+import { getAccountPorts } from '@/utils/account-ports'
 
 const formatCurrency = (value?: string | number | null) => {
   const normalized =
@@ -39,16 +40,7 @@ const AccountPage = () => {
   const balanceText = formatCurrency(user?.balance)
   const autoLaunchEnabled = Boolean(verge?.enable_auto_launch)
   const keepProxyEnabled = Boolean(verge?.enable_proxy_guard)
-  const httpPortText = verge?.verge_port
-    ? String(verge.verge_port)
-    : clashConfig?.port
-      ? String(clashConfig.port)
-      : '\u4e0d\u53ef\u7528'
-  const socksPortText = verge?.verge_socks_port
-    ? String(verge.verge_socks_port)
-    : clashConfig?.socksPort
-      ? String(clashConfig.socksPort)
-      : '\u4e0d\u53ef\u7528'
+  const { http, socks } = getAccountPorts(verge, clashConfig)
 
   const tileStyle = (lastColumn = false, secondRow = false) =>
     ({
@@ -205,7 +197,7 @@ const AccountPage = () => {
                 </Typography>
               </Stack>
               <Typography sx={{ mt: 2.1, pl: 5.15, fontSize: 15, fontWeight: 500, color: '#6f7685' }}>
-                {httpPortText}
+                {http ?? '\u4e0d\u53ef\u7528'}
               </Typography>
             </Box>
           </Grid>
@@ -219,7 +211,7 @@ const AccountPage = () => {
                 </Typography>
               </Stack>
               <Typography sx={{ mt: 2.1, pl: 5.15, fontSize: 15, fontWeight: 500, color: '#6f7685' }}>
-                {socksPortText}
+                {socks ?? '\u4e0d\u53ef\u7528'}
               </Typography>
             </Box>
           </Grid>
