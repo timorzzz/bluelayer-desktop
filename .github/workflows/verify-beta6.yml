@@ -6,7 +6,7 @@ permissions:
   contents: read
 concurrency:
   group: verify-desktop-beta6-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 env:
   HUSKY: '0'
   RUSTUP_TOOLCHAIN: '1.91.0'
@@ -70,11 +70,11 @@ jobs:
       - name: Check stable and alpha core configuration in memory
         if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
         run: node scripts/verify-memory-core.mjs "$BLUELAYER_BUILD_TARGET"
-      - name: Cache Cargo dependencies and native test compilation
+      - name: Restore Cargo dependencies and native test compilation
+        id: rust_cache
         if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          save-always: true
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
@@ -84,6 +84,12 @@ jobs:
           key: beta6-v1-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             beta6-v1-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      - name: Regenerate Tauri plugin permission files on restored runners
+        if: ${{ !cancelled() && steps.rust_cache.outputs.cache-matched-key != '' }}
+        run: |
+          # Tauri writes permissions to the checkout, outside Cargo's target directory.
+          # Rebuild just the affected build scripts and their dependents.
+          cargo clean --locked --target "$BLUELAYER_BUILD_TARGET" -p tauri-plugin-mihomo -p tauri-plugin-clash-verge-sysinfo -p bluelayer
       - name: Verify Rust controller with synthetic and real IPC
         if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
         run: |
@@ -97,3 +103,14 @@ jobs:
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
         run: |
           cargo test --locked --target "$BLUELAYER_BUILD_TARGET" -p bluelayer --no-default-features --lib -- memory core::manager::input::tests cmd::panel::tests
+      - name: Save compilation cache for subsequent source checks
+        if: ${{ !cancelled() && steps.native.outcome != 'skipped' && steps.rust_cache.outputs.cache-hit != 'true' && steps.rust_cache.outputs.cache-primary-key != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/${{ matrix.target }}/debug
+          key: ${{ steps.rust_cache.outputs.cache-primary-key }}
