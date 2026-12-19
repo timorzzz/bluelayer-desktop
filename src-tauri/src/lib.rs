@@ -127,6 +127,8 @@ mod app_init {
         let window_state_plugin = tauri_plugin_window_state::Builder::new()
             .with_filename(files::WINDOW_STATE)
             .with_state_flags(fixed_state_flags)
+            // Restoring VISIBLE would reveal an unfinished panel before its cookie reload.
+            .with_filter(|label| !label.starts_with(cmd::PANEL_WINDOW_PREFIX))
             .build();
         app.handle().plugin(window_state_plugin)?;
         Ok(())

@@ -53,6 +53,7 @@ function boot(stored) {
 		nav: { login: {}, nav: [] },
 		yaml: "proxies: []",
 		windowArgs: [],
+		windowCount: 0,
 		queries: [],
 	};
 	const cmds = {
@@ -109,7 +110,9 @@ function boot(stored) {
 		},
 		async writeBluelayerDiagnostic() {},
 		async openBluelayerPanelWindow(...args) {
+			options.windowCount++;
 			options.windowArgs = args;
+			await options.onOpen?.();
 		},
 	};
 	const mods = {
@@ -242,6 +245,77 @@ test("missing nav opens the same-site fallback and external navigation receives 
 	assert.equal(b.options.windowArgs[0], "https://help.example.test/");
 	assert.equal(b.options.windowArgs[2], undefined);
 });
+for (const [action, page, path] of [
+	["openRechargePage", "recharge", "/user/code"],
+	["openPurchasePage", "purchase", "/user/shop"],
+	["openSupportPage", "support", "/help"],
+	["openInvitePage", "invite", "/user/invite"],
+]) {
+	test(`${page} shows progress before resolution and waits for the native window`, async () => {
+		const { svc, options } = boot();
+		options.nav = { nav: [{ desc: "联系客服", link: "/help" }] };
+		await svc.loginBluelayer("fixture", "fake");
+		const started = gate(), shown = gate();
+		options.onOpen = () => {
+			started.resolve();
+			return shown.promise;
+		};
+		const opening = svc[action]();
+		assert.equal(svc.getBluelayerState().panel.page, page);
+		assert.equal(svc.getBluelayerState().panel.status, "loading");
+		await started.promise;
+		await svc.openInvitePage();
+		svc.dismissPanelError();
+		assert.equal(options.windowCount, 1);
+		assert.equal(options.windowArgs[0], panel + path);
+		assert.equal(options.windowArgs[2], "session=test");
+		assert.equal(options.windowArgs[3], panel);
+		assert.equal(options.windowArgs[4], page === "support" ? "support" : "account");
+		assert.equal(svc.getBluelayerState().panel.status, "loading");
+		shown.resolve();
+		await opening;
+		assert.equal(svc.getBluelayerState().panel, null);
+	});
+}
+
+test("a panel failure can be dismissed or retried without exposing the native error", async () => {
+	const { svc, options } = boot();
+	await svc.loginBluelayer("fixture", "fake");
+	options.onOpen = () => { throw new Error("sensitive error details"); };
+	await svc.openPurchasePage();
+	assert.equal(svc.getBluelayerState().panel.status, "failed");
+	assert.doesNotMatch(JSON.stringify(svc.getBluelayerState().panel), /sensitive/);
+	svc.dismissPanelError();
+	assert.equal(svc.getBluelayerState().panel, null);
+	await svc.openSupportPage();
+	const failed = svc.getBluelayerState().panel;
+	options.onOpen = undefined;
+	await svc.openPanelPage(failed.page);
+	assert.equal(options.windowCount, 3);
+	assert.equal(svc.getBluelayerState().panel, null);
+});
+
+test("logout during link resolution cannot open a window for the previous session", async () => {
+	const { svc, options } = boot();
+	await svc.loginBluelayer("fixture", "fake");
+	const pending = svc.openRechargePage();
+	await Promise.all([pending, svc.logoutBluelayer()]);
+	assert.equal(options.windowCount, 0);
+	assert.equal(svc.getBluelayerState().panel, null);
+});
+
+test("registration and password reset keep their separate public flow", async () => {
+	const { svc, options } = boot();
+	await svc.loginBluelayer("fixture", "fake");
+	for (const open of [svc.openRegisterPage, svc.openForgotPasswordPage]) {
+		const pending = open();
+		assert.equal(svc.getBluelayerState().panel, null);
+		await pending;
+		assert.equal(options.windowArgs[2], undefined);
+		assert.equal(options.windowArgs[4], undefined);
+	}
+});
+
 test("SQL and ISO dates both expire and malformed dates do not admit a paid session", () => {
 	const { svc } = boot();
 	for (const expiry of [

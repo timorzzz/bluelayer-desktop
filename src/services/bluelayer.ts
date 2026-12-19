@@ -130,7 +130,20 @@ type ResolvedPanel = {
 	purchasePath: string;
 };
 
+export const panelTitles = {
+	recharge: "余额充值",
+	purchase: "套餐中心",
+	support: "客服中心",
+	invite: "邀请返利",
+} as const;
+
+type PanelPage = keyof typeof panelTitles;
+type PanelState =
+	| { page: PanelPage; status: "loading" }
+	| { page: PanelPage; status: "failed"; message: string };
+
 type BluelayerState = {
+	panel: PanelState | null;
 	ready: boolean;
 	checking: boolean;
 	authenticated: boolean;
@@ -142,6 +155,7 @@ type BluelayerState = {
 };
 
 const defaultState: BluelayerState = {
+	panel: null;
 	ready: false,
 	checking: false,
 	authenticated: false,
@@ -1108,7 +1122,7 @@ export async function loginBluelayer(username: string, password: string) {
 	const generation = ++sessionGeneration;
 	bootstrapPromise = null;
 	subscriptionRefreshPromise = null;
-	setState({ checking: true });
+	setState({ checking: true, panel: null });
 	try {
 		const connection = state.connection;
 		if (
@@ -1296,35 +1310,58 @@ export async function logoutBluelayer() {
 	if (generation === sessionGeneration) setState({ checking: false, ready: true });
 }
 
-export async function openPurchasePage() {
-	const current = state.session;
-	const resolved = await (current ? sessionPanel(current) : resolvePanel());
-	const loginConfig = await fetchLoginConfig();
-	const targetUrl = toAbsoluteUrl(
-		resolved.baseUrl,
-		loginConfig.purchase_path || "/user/shop",
-	);
-
-	await openBluelayerPanelWindow(
-		targetUrl,
-		"\u0042\u006c\u0075\u0065\u006c\u0061\u0079\u0065\u0072 \u5957\u9910\u4e2d\u5fc3",
-		current?.panelOrigin && new URL(targetUrl).origin === new URL(current.panelOrigin).origin ? current.cookie : undefined,
-		current?.panelOrigin,
-	);
+async function panelPath(page: PanelPage, baseUrl: string) {
+	switch (page) {
+		case "recharge": return "/user/code";
+		case "invite": return "/user/invite";
+		case "purchase": return (await fetchLoginConfig()).purchase_path || "/user/shop";
+		case "support": {
+			const nav = await fetchConfigSegment<NavItemConfig[]>(baseUrl, "nav").catch(() => []);
+			return nav.find((item) => item.desc?.includes("客服"))?.link || "/user/shop";
+		}
+	}
 }
 
-export async function openRechargePage() {
+export async function openPanelPage(page: PanelPage) {
+	if (state.panel?.status === "loading") return;
+	const generation = sessionGeneration;
 	const current = state.session;
-	const resolved = await (current ? sessionPanel(current) : resolvePanel());
-	const targetUrl = toAbsoluteUrl(resolved.baseUrl, "/user/code");
+	setState({ panel: { page, status: "loading" } });
+	try {
+		const { baseUrl } = await (current ? sessionPanel(current) : resolvePanel());
+		const targetUrl = toAbsoluteUrl(baseUrl, await panelPath(page, baseUrl));
+		checkSession(generation);
+		const sameOrigin = current?.panelOrigin &&
+			new URL(targetUrl).origin === new URL(current.panelOrigin).origin;
 
-	await openBluelayerPanelWindow(
-		targetUrl,
-		"\u0042\u006c\u0075\u0065\u006c\u0061\u0079\u0065\u0072 \u4f59\u989d\u5145\u503c",
-		current?.panelOrigin && new URL(targetUrl).origin === new URL(current.panelOrigin).origin ? current.cookie : undefined,
-		current?.panelOrigin,
-	);
+		// Native completion includes cookie injection and the final page load.
+		await openBluelayerPanelWindow(
+			targetUrl,
+			`Bluelayer ${panelTitles[page]}`,
+			sameOrigin ? current?.cookie : undefined,
+			current?.panelOrigin,
+			page === "support" ? "support" : "account",
+		);
+		if (generation === sessionGeneration) setState({ panel: null });
+	} catch (error) {
+		if (generation !== sessionGeneration) return;
+		const message = error === "panel_auth_required"
+			? "网页未能自动登录，请重试或重新登录客户端"
+			: error === "panel_timeout"
+				? "加载超时，请检查网络后重试"
+				: "暂时无法打开页面，请稍后重试";
+		setState({ panel: { page, status: "failed", message } });
+	}
 }
+
+export function dismissPanelError() {
+	if (state.panel?.status === "failed") setState({ panel: null });
+}
+
+export const openPurchasePage = () => openPanelPage("purchase");
+export const openRechargePage = () => openPanelPage("recharge");
+export const openInvitePage = () => openPanelPage("invite");
+export const openSupportPage = () => openPanelPage("support");
 
 export async function openForgotPasswordPage() {
 	const current = state.session;
@@ -1341,38 +1378,6 @@ export async function openRegisterPage() {
 	await openBluelayerPanelWindow(
 		toAbsoluteUrl(resolved.baseUrl, "/auth/register"),
 		"\u0042\u006c\u0075\u0065\u006c\u0061\u0079\u0065\u0072 \u6ce8\u518c",
-	);
-}
-
-export async function openSupportPage() {
-	const current = state.session;
-	const { baseUrl } = await (current ? sessionPanel(current) : resolvePanel());
-	const nav = await fetchConfigSegment<NavItemConfig[]>(baseUrl, "nav").catch(
-		() => [],
-	);
-	const support = nav.find((item) =>
-		(item.desc || "").includes("\u5ba2\u670d"),
-	)?.link;
-	const fallbackUrl = toAbsoluteUrl(baseUrl, "/user/shop");
-	const targetUrl = toAbsoluteUrl(baseUrl, support || fallbackUrl);
-	await openBluelayerPanelWindow(
-		targetUrl,
-		"\u0042\u006c\u0075\u0065\u006c\u0061\u0079\u0065\u0072 \u5ba2\u670d\u4e2d\u5fc3",
-		current?.panelOrigin && new URL(targetUrl).origin === new URL(current.panelOrigin).origin ? current.cookie : undefined,
-		current?.panelOrigin,
-	);
-}
-
-export async function openInvitePage() {
-	const current = state.session;
-	const { baseUrl } = await (current ? sessionPanel(current) : resolvePanel());
-	const targetUrl = toAbsoluteUrl(baseUrl, "/user/invite");
-
-	await openBluelayerPanelWindow(
-		targetUrl,
-		"\u0042\u006c\u0075\u0065\u006c\u0061\u0079\u0065\u0072 \u9080\u8bf7\u8fd4\u5229",
-		current?.panelOrigin && new URL(targetUrl).origin === new URL(current.panelOrigin).origin ? current.cookie : undefined,
-		current?.panelOrigin,
 	);
 }
 

@@ -9,6 +9,7 @@ import { RouterProvider } from 'react-router'
 import { MihomoWebSocket } from 'tauri-plugin-mihomo-api'
 
 import { BaseErrorBoundary } from './components/base'
+import { PanelLoadingDialog } from './components/bluelayer/panel-loading-dialog'
 import { hideInitialOverlay } from './pages/_layout/utils'
 import { router } from './pages/_routers'
 import { AppDataProvider } from './providers/app-data-provider'
@@ -58,6 +59,7 @@ const initializeApp = (initialThemeMode: 'light' | 'dark') => {
             <WindowProvider>
               <AppDataProvider>
                 <RouterProvider router={router} />
+                <PanelLoadingDialog />
               </AppDataProvider>
             </WindowProvider>
           </QueryClientProvider>

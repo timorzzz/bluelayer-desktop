@@ -159,12 +159,14 @@ export async function openBluelayerPanelWindow(
 	title?: string,
 	cookie?: string,
 	cookieOrigin?: string,
+	mode?: "account" | "support",
 ) {
 	return invoke<void>("open_bluelayer_panel_window", {
 		url,
 		title,
 		cookieOrigin,
 		cookie,
+		mode,
 	});
 }
 
