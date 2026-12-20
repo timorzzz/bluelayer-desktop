@@ -1,0 +1,149 @@
+name: Verify and publish Bluelayer 1.0.7-beta.7
+on:
+  push:
+    branches: [packaging/desktop-1.0.7-beta.7]
+    paths: ['.github/workflows/publish-beta7.yml']
+permissions:
+  actions: read
+  contents: read
+env:
+  SOURCE: 1508415c1386d2b8df0298b7eb5ab6361b8fface
+  RELEASE_TAG: v1.0.7-beta.7
+  GH_REPO: ${{ github.repository }}
+  RUN_WINDOWS: '50601276045'
+  RUN_MAC_ARM: '50601276045'
+  RUN_MAC_INTEL: '50601276045'
+  RUN_UBUNTU: '50601276045'
+jobs:
+  smoke:
+    name: Verify standard Windows setup and system WebView2
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Retrieve standard installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$RUN_WINDOWS" -n Bluelayer-windows-x64
+          tr -d '\r' < SHA256.txt | sha256sum -c -
+      - name: Install and launch standard setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Start-Process -FilePath (Resolve-Path 'Bluelayer_1.0.7-beta.7_x64-setup.exe').Path -ArgumentList '/S' -PassThru
+          if (!$setup.WaitForExit(240000) -or $setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
+          $root = Join-Path $env:ProgramFiles 'Bluelayer'
+          if (Get-ChildItem $root -Recurse -Filter msedgewebview2.exe) { throw 'Fixed runtime in standard setup' }
+          $app = Start-Process -FilePath "$root\bluelayer.exe" -WorkingDirectory $root -PassThru
+          try {
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep -Seconds 2
+              $app.Refresh()
+              if ($app.HasExited) { throw "App exited $($app.ExitCode)" }
+              $wv = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.ParentProcessId -eq $app.Id }
+              if ($wv -and $app.Responding) {
+                Write-Host "Standard setup installed. WebView2 path: $($wv.ExecutablePath)"
+                Start-Sleep -Seconds 5
+                $app.Refresh()
+                if ($app.HasExited -or !$app.Responding) { throw 'App is not responding' }
+                Write-Host 'PASS standard setup'
+                return
+              }
+            }
+            throw 'No system WebView2 process under Bluelayer'
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+          }
+  publish:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check source identity and all five package hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = timorzzz/bluelayer-desktop
+          test "$(node -p 'require("./package.json").version')" = 1.0.7-beta.7
+          gh api "repos/$GH_REPO" --jq .private | grep -qx false
+          for run in "$RUN_WINDOWS" "$RUN_MAC_ARM" "$RUN_MAC_INTEL" "$RUN_UBUNTU"; do
+            gh api "repos/$GH_REPO/actions/runs/$run" | jq -e '(.conclusion=="success") and (.head_branch=="packaging/desktop-1.0.7-beta.7") and (.path==".github/workflows/desktop-beta7.yml")'
+          done
+          git diff --exit-code "$SOURCE" HEAD -- src src-tauri crates Cargo.toml Cargo.lock scripts package.json pnpm-lock.yaml
+          mkdir upload
+          fetch_package() {
+            local run=$1 artifact=$2 name=$3 manifest=$4
+            local source
+            source=$(gh api "repos/$GH_REPO/actions/runs/$run" --jq .head_sha)
+            git diff --exit-code "$SOURCE" "$source" -- src src-tauri crates scripts Cargo.lock Cargo.toml package.json pnpm-lock.yaml
+            gh run download "$run" -n "$artifact" -D "incoming/$artifact"
+            (
+              cd "incoming/$artifact"
+              test -s "$name"
+              test "$(awk 'END {print NR}' "$manifest")" -eq 1
+              hash=$(awk 'NR==1{print tolower($1)}' "$manifest")
+              printf '%s  %s\n' "$hash" "$name" | sha256sum -c -
+            )
+            cp "incoming/$artifact/$name" upload/
+          }
+          fetch_package "$RUN_WINDOWS" Bluelayer-windows-x64 Bluelayer_1.0.7-beta.7_x64-setup.exe SHA256.txt
+          fixed=Bluelayer_1.0.7-beta.7_x64_fixed_webview2-setup.exe
+          fetch_package "$RUN_WINDOWS" Bluelayer-windows-webview2 "$fixed" "$fixed.sha256"
+          fetch_package "$RUN_MAC_ARM" Bluelayer-macos-arm64 Bluelayer_1.0.7-beta.7_arm64.dmg SHA256.txt
+          fetch_package "$RUN_MAC_INTEL" Bluelayer-macos-x86_64 Bluelayer_1.0.7-beta.7_x86_64.dmg SHA256.txt
+          fetch_package "$RUN_UBUNTU" Bluelayer-ubuntu-amd64 Bluelayer_1.0.7-beta.7-1ubuntu22.04.1_amd64.deb SHA256.txt
+          (cd upload && sha256sum *.deb *.exe *.dmg | tee SHA256SUMS-1.0.7-beta.7.txt)
+      - name: Publish the test release and verify each public download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat >description.md <<'NOTES'
+          ## Bluelayer 桌面版 1.0.7-beta.7
+
+          本版供真机测试。升级前请从托盘完全退出旧客户端。
+
+          ### 本版改动
+
+          - 在同一进程中，会话和内存线路仍然有效时，从轻量模式唤醒会直接回到首页。内核响应较慢时优先读取本地线路，避免重复登录和下载订阅。
+          - 关闭主窗口、唤醒窗口、内嵌网页和更新提示窗的开发者工具，禁用 F12 和调试快捷键。
+          - 保留订阅及运行配置仅在内存中处理的方式。完整退出后再启动仍需联网获取线路。手动同步、24 小时刷新以及会话与套餐的过期检查继续生效。
+
+          ### 选择安装包
+
+          - Windows x64 任选一份。普通版使用系统 WebView2，未安装运行库时可能需要联网。文件名含 `fixed_webview2` 的版本内置 Microsoft WebView2 133.0.3065.92 x64。
+          - macOS 的 Apple 芯片选择 `arm64.dmg`，Intel 选择 `x86_64.dmg`。两份 DMG 均为本地测试签名，未经 Apple 公证。
+          - Ubuntu 22.04 及以上的 amd64 系统在下载目录使用 `sudo apt install ./Bluelayer_1.0.7-beta.7-1ubuntu22.04.1_amd64.deb` 安装。
+
+          ### 建议测试
+
+          连接并手选一条线路，进入托盘轻量模式后连续唤醒数次，检查首页、所选线路与代理状态。再在主界面及充值、套餐、客服、邀请页面检查 F12。请使用本页的 `SHA256SUMS-1.0.7-beta.7.txt` 核对下载文件。
+          NOTES
+          ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG" || { echo "Existing tag, refusing replacement"; exit 1; }
+          gh release create "$RELEASE_TAG" --target "$SOURCE" --title 'Bluelayer 1.0.7-beta.7' --prerelease --latest=false --notes-file description.md upload/*
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" > release.json
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$SOURCE"
+          mkdir downloaded
+          for path in upload/*; do
+            name="${path##*/}"
+            url=$(jq -er --arg n "$name" '.assets[] | select(.name==$n) | .browser_download_url' release.json)
+            test "$url" = "https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/$name"
+            curl --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors --fail --location --silent --show-error -o "downloaded/$name" "$url"
+          done
+          cmp upload/SHA256SUMS-1.0.7-beta.7.txt downloaded/SHA256SUMS-1.0.7-beta.7.txt
+          (cd downloaded && sha256sum -c SHA256SUMS-1.0.7-beta.7.txt)
+          jq -e '(.draft==false) and .prerelease and (.assets | length==6)' release.json
+          for path in upload/*; do
+            digest="sha256:$(sha256sum "$path" | cut -d' ' -f1)"
+            jq -ce --arg n "${path##*/}" --arg d "$digest" '.assets[] | select(.name==$n and .state=="uploaded" and (.digest==null or .digest==$d)) | {name,size,digest:$d,url:.browser_download_url}' release.json
+          done
+          jq -r .html_url release.json
