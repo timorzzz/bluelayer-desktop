@@ -5,6 +5,7 @@ target="${BLUELAYER_BUILD_TARGET:?}"
 case "$target" in
   x86_64-pc-windows-msvc) src=Bluelayer_1.0.7-beta.5_x64-setup.exe ;;
   aarch64-apple-darwin) src=Bluelayer_1.0.7-beta.5_arm64.dmg ;;
+  x86_64-apple-darwin) src=Bluelayer_1.0.7-beta.5_x86_64.dmg ;;
   x86_64-unknown-linux-gnu) src=Bluelayer_1.0.7-beta.5-1ubuntu22.04.1_amd64.deb ;;
   *) echo "Unsupported target $target" >&2; exit 1 ;;
 esac

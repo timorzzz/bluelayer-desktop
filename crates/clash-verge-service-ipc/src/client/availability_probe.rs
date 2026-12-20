@@ -18,10 +18,27 @@ pub enum ServiceAvailability {
 
 /// The caller bounds the complete check, including the service manager lookup.
 pub async fn probe_availability() -> Result<ServiceAvailability> {
+    probe_at(std::path::Path::new(IPC_PATH)).await
+}
+
+pub(crate) async fn probe_at(path: &std::path::Path) -> Result<ServiceAvailability> {
     #[cfg(unix)]
-    let connection = tokio::net::UnixStream::connect(IPC_PATH).await;
+    let connection = tokio::net::UnixStream::connect(path).await;
     #[cfg(windows)]
-    let connection = tokio::net::windows::named_pipe::ClientOptions::new().open(IPC_PATH);
+    let connection = {
+        // A healthy pipe can have all instances in use. Retry only ERROR_PIPE_BUSY
+        // inside the existing deadline. ERROR_FILE_NOT_FOUND goes straight to SCM.
+        let options = tokio::net::windows::named_pipe::ClientOptions::new();
+        let mut stream = options.open(path);
+        for ms in [15, 30, 60, 120, 240] {
+            if !matches!(&stream, Err(error) if error.raw_os_error() == Some(231)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            stream = options.open(path);
+        }
+        stream
+    };
 
     check_connection(connection, service_without_endpoint).await
 }

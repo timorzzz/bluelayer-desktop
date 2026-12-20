@@ -107,6 +107,7 @@ try {
 		"use std::time::Duration;",
 		"use serde_yaml_ng::Mapping;",
 		"use clash_verge_logging::{logging, Type};",
+		extractFunction(service, "probe_service_state"),
 		extractFunction(service, "is_service_available"),
 		"pub async fn check_availability_type() -> Result<bool> { is_service_available().await }",
 		extractFunction(config, "remove_config_key"),

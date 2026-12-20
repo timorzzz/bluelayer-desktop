@@ -6,11 +6,16 @@ use crate::{
     config::{Config, IVerge, memory::APPLY_LOCK},
     core::{handle::Handle, validate::CoreConfigValidator},
     feat::VERGE_PATCH_LOCK,
-    utils::dirs,
+    utils::{dirs, help},
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use clash_verge_logging::{Type, logging, logging_error};
-use std::time::Duration;
+use std::{
+    fs,
+    io::{self, Write as _},
+    path::Path,
+    time::Duration,
+};
 
 impl CoreManager {
     pub async fn change_core(&self, requested: &str) -> Result<&'static str> {
@@ -53,7 +58,7 @@ impl CoreManager {
                 ensure!(!Handle::global().is_exiting(), "应用正在退出");
                 let mut next = (*settings.data_arc()).clone();
                 next.clash_core = Some(target.into());
-                next.save_file().await.context("无法保存内核设置")?;
+                save_preference(&next).await.context("无法保存内核设置")?;
                 settings.edit_draft(|draft| draft.clash_core = next.clash_core);
                 settings.apply();
                 Ok(())
@@ -67,6 +72,33 @@ impl CoreManager {
         }
         result.map(|()| target)
     }
+}
+
+// Only the application's preferences go through this path, never the runtime
+// configuration. Keep the old settings readable even when the disk fills up.
+async fn save_preference(next: &IVerge) -> Result<()> {
+    let path = dirs::verge_path()?;
+    let doc = help::serialize_yaml(next, Some("# Clash Verge Config")).await?;
+    tokio::task::spawn_blocking(move || replace_preferences(&path, |file| file.write_all(doc.as_bytes()))).await??;
+    Ok(())
+}
+
+fn replace_preferences(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    let tmp = path.with_file_name(format!(".prefs-{}.tmp", nanoid::nanoid!(12)));
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.write(true).create_new(true).open(&tmp)?;
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// The caller already stopped the original. Reap a failed candidate before
@@ -170,7 +202,7 @@ mod tests {
     #[tokio::test]
     async fn real_core_switch_reuses_controller_and_preserves_live_config() -> Result<()> {
         use crate::core::manager::input;
-        use std::{env, fs, net::TcpListener, path::Path, process::Command};
+        use std::{env, net::TcpListener, process::Command};
         use tokio::{process::Child, sync::Mutex};
         let Ok(target) = env::var("BLUELAYER_BUILD_TARGET") else {
             ensure!(env::var_os("CI").is_none(), "Missing BLUELAYER_BUILD_TARGET in CI");
@@ -250,6 +282,26 @@ mod tests {
                 Some("yaml" | "yml")
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn preference_write_failure_retains_original_and_cleans_partial_file() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("prefs-test-{}", nanoid::nanoid!(12)));
+        fs::create_dir(&home)?;
+        scopeguard::defer! { let _ = fs::remove_dir_all(&home); }
+        let path = home.join("prefs");
+        fs::write(&path, b"original")?;
+        let failed = replace_preferences(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("simulated disk error"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&path)?, b"original");
+        assert_eq!(fs::read_dir(&home)?.count(), 1);
+        replace_preferences(&path, |file| file.write_all(b"complete"))?;
+        assert_eq!(fs::read(&path)?, b"complete");
+        assert_eq!(fs::read_dir(&home)?.count(), 1);
         Ok(())
     }
 }

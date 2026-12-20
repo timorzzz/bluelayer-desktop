@@ -27,6 +27,7 @@ jobs:
           - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { runner: windows-2022, target: x86_64-pc-windows-msvc }
           - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
     defaults:
       run:
         shell: bash
@@ -44,7 +45,11 @@ jobs:
       - name: Configure macOS toolchain
         if: runner.os == 'macOS'
         run: |
-          test "$(uname -m)" = arm64
+          case "$BLUELAYER_BUILD_TARGET" in
+            aarch64-apple-darwin) test "$(uname -m)" = arm64 ;;
+            x86_64-apple-darwin) test "$(uname -m)" = x86_64 ;;
+            *) exit 1 ;;
+          esac
           echo "RUSTUP_HOME=$RUNNER_TEMP/bluelayer-rustup" >> "$GITHUB_ENV"
           echo 'MACOSX_DEPLOYMENT_TARGET=11.0' >> "$GITHUB_ENV"
       - name: Install Ubuntu desktop development libraries
@@ -100,7 +105,9 @@ jobs:
         if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
         env:
           BLUELAYER_TEST_NO_SERVICE: '1'
-        run: cargo test --locked -p clash_verge_service_ipc --features client --lib --target "$BLUELAYER_BUILD_TARGET" availability_probe
+        run: |
+          cargo test --locked -p clash_verge_service_ipc --features client --lib --target "$BLUELAYER_BUILD_TARGET" availability_probe
+          cargo test --locked -p clash_verge_service_ipc --features client,standalone --lib --target "$BLUELAYER_BUILD_TARGET" core::server::tests::configured_listener_serves_authenticated_version -- --exact
       - name: Verify platform, service and real routing regressions
         id: native
         if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
@@ -111,7 +118,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="node $(cygpath -am scripts/windows-test-manifest.mjs)"
           fi
-          cargo test --locked --target "$BLUELAYER_BUILD_TARGET" -p bluelayer --no-default-features --lib -- memory core::manager::input::tests cmd::panel::tests module::lightweight_session::tests cmd::core_snapshot::tests core::manager::switch::tests
+          cargo test --locked --target "$BLUELAYER_BUILD_TARGET" -p bluelayer --no-default-features --lib -- memory core::manager::input::tests cmd::panel::tests module::lightweight_session::tests cmd::core_snapshot::tests core::manager::switch::tests core::service::startup_tests
       - name: Save compilation cache for subsequent source checks
         if: ${{ !cancelled() && steps.native.outcome != 'skipped' && steps.rust_cache.outputs.cache-hit != 'true' && steps.rust_cache.outputs.cache-primary-key != '' }}
         uses: actions/cache/save@v4

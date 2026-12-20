@@ -70,7 +70,7 @@ impl Config {
         // init Tun mode
         let handle = Handle::app_handle();
         let is_admin = is_current_app_handle_admin(handle);
-        if !is_admin && !service::is_service_available().await.unwrap_or(false) {
+        if !is_admin && verge.enable_tun_mode == Some(true) && !service::service_ready_for_tun_startup().await {
             let verge = Self::verge().await;
             verge.edit_draft(|d| {
                 d.enable_tun_mode = Some(false);

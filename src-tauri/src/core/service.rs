@@ -600,6 +600,10 @@ pub(crate) async fn stop_core_by_service() -> Result<()> {
 
 /// Background probes must not enter the retry loop used by installation and core control.
 pub async fn is_service_available() -> Result<bool> {
+    Ok(probe_service_state().await? == clash_verge_service_ipc::ServiceAvailability::Ready)
+}
+
+async fn probe_service_state() -> Result<clash_verge_service_ipc::ServiceAvailability> {
     let probe = async {
         #[cfg(unix)]
         {
@@ -618,12 +622,69 @@ pub async fn is_service_available() -> Result<bool> {
         .await
         .context("Service IPC availability check timed out")
         .and_then(|result| result)
-        .map(|state| state == clash_verge_service_ipc::ServiceAvailability::Ready)
         .map_err(|error| {
             let detail = service_diagnostics::sanitize(&format!("{error:#}"));
-            logging!(warn, Type::Service, "[ServiceDiag] availability_failed cause={}", detail);
+            logging!(
+                warn,
+                Type::Service,
+                "[ServiceDiag] availability_failed cause={}",
+                detail
+            );
             anyhow::anyhow!(detail)
         })
+}
+
+// Only cold-start restoration of an enabled TUN can wait for the OS to start
+// its daemon. UI/tray checks and genuinely absent services never pay this delay.
+pub(crate) async fn service_ready_for_tun_startup() -> bool {
+    wait_for_pending_service(probe_service_state, crate::constants::timing::SERVICE_WAIT_MAX).await
+}
+
+async fn wait_for_pending_service<F>(mut probe: impl FnMut() -> F, budget: Duration) -> bool
+where
+    F: Future<Output = Result<clash_verge_service_ipc::ServiceAvailability>>,
+{
+    use clash_verge_service_ipc::ServiceAvailability;
+    tokio::time::timeout(budget, async {
+        loop {
+            match probe().await {
+                Ok(ServiceAvailability::Ready) => return true,
+                Ok(ServiceAvailability::Pending) => {
+                    tokio::time::sleep(crate::constants::timing::SERVICE_WAIT_INTERVAL).await
+                }
+                _ => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use clash_verge_service_ipc::ServiceAvailability::*;
+    use std::future::ready;
+
+    #[tokio::test]
+    async fn tun_startup_waits_only_for_pending_service() {
+        for (states, expected) in [
+            (vec![Pending, Ready], true),
+            (vec![NotInstalled], false),
+            (vec![Stopped], false),
+            (vec![Ready], true),
+        ] {
+            let mut states = states.into_iter();
+            let result = wait_for_pending_service(
+                || ready(Ok(states.next().expect("unexpected retry"))),
+                Duration::from_secs(2),
+            )
+            .await;
+            assert_eq!(result, expected);
+            assert!(states.next().is_none());
+        }
+        assert!(!wait_for_pending_service(|| ready(Ok(Pending)), Duration::from_millis(20)).await);
+    }
 }
 
 pub async fn wait_and_check_service_available(status: &mut ServiceManager) -> Result<()> {

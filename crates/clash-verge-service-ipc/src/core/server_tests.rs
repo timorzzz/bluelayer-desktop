@@ -59,6 +59,11 @@ async fn configured_listener_serves_authenticated_version() -> Result<()> {
         if let Ok(Ok(response)) = &result {
             assert_eq!(response.code, 0);
             assert_eq!(response.data.as_deref(), Some(VERSION));
+            #[cfg(feature = "client")]
+            {
+                let state = tokio::time::timeout(Duration::from_millis(750), crate::client::probe_at(&path)).await??;
+                assert_eq!(state, crate::ServiceAvailability::Ready);
+            }
             return Ok(());
         }
         if Instant::now() >= deadline {

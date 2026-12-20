@@ -56,16 +56,18 @@ pub async fn read_seq_map(path: &PathBuf) -> Result<SeqMap> {
     read_yaml(path).await
 }
 
+pub(crate) async fn serialize_yaml<T: Serialize + Sync>(data: &T, prefix: Option<&str>) -> Result<String> {
+    let data_str = with_encryption(|| async { serde_yaml_ng::to_string(data) }).await?;
+    Ok(match prefix {
+        Some(prefix) => format!("{prefix}\n\n{data_str}"),
+        None => data_str,
+    })
+}
+
 /// save the data to the file
 /// can set `prefix` string to add some comments
 pub async fn save_yaml<T: Serialize + Sync>(path: &PathBuf, data: &T, prefix: Option<&str>) -> Result<()> {
-    let data_str = with_encryption(|| async { serde_yaml_ng::to_string(data) }).await?;
-
-    let yaml_str = match prefix {
-        Some(prefix) => format!("{prefix}\n\n{data_str}"),
-        None => data_str,
-    };
-
+    let yaml_str = serialize_yaml(data, prefix).await?;
     let path_str = path.as_os_str().to_string_lossy().to_string();
     tokio::fs::write(path, yaml_str.as_bytes())
         .await

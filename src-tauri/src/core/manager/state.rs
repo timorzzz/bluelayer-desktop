@@ -171,10 +171,10 @@ impl CoreManager {
 
     pub(super) async fn stop_core_by_service(&self) -> Result<()> {
         logging!(info, Type::Core, "Stopping service");
-        defer! {
-            self.set_running_mode(RunningMode::NotRunning);
-        }
+        // A failed stop RPC does not prove the old controller is gone. Keep
+        // snapshot reads and subsequent service operations possible until ACK.
         service::stop_core_by_service().await?;
+        self.set_running_mode(RunningMode::NotRunning);
         Ok(())
     }
 }

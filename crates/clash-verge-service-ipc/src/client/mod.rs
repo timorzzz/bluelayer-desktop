@@ -16,6 +16,8 @@ use crate::{
 };
 
 mod availability_probe;
+#[cfg(all(test, feature = "standalone"))]
+pub(crate) use availability_probe::probe_at;
 #[cfg(unix)]
 pub use availability_probe::service_without_endpoint;
 pub use availability_probe::{ServiceAvailability, probe_availability};
