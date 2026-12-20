@@ -1,5 +1,6 @@
 name: Verify desktop memory and lightweight sessions
 on:
+  workflow_dispatch:
   push:
     branches: ['development/desktop-1.0.7-beta.6', 'development/desktop-1.0.7-beta.7']
 permissions:
