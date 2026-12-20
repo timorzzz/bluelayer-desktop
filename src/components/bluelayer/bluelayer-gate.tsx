@@ -1,4 +1,5 @@
 import {
+	AccountBalanceWalletRounded,
 	LogoutRounded,
 	SupportAgentRounded,
 	VisibilityOffRounded,
@@ -32,6 +33,7 @@ import {
 	logoutBluelayer,
 	openForgotPasswordPage,
 	openPurchasePage,
+	openRechargePage,
 	openRegisterPage,
 	openSupportPage,
 	saveRememberedCredentials,
@@ -382,14 +384,24 @@ export const BluelayerGate = () => {
 									</Typography>
 								</Box>
 
-								<Button
-									variant="contained"
-									startIcon={<WorkspacePremiumRounded />}
-									onClick={() => void openPurchasePage()}
-									sx={{ height: 40, fontWeight: 700, boxShadow: "none" }}
-								>
-									升级或续费
-								</Button>
+								<Stack direction="row" spacing={1.5}>
+									<Button
+										variant="contained"
+										startIcon={<WorkspacePremiumRounded />}
+										onClick={() => void openPurchasePage()}
+										sx={{ flex: 1, height: 40, fontWeight: 700, boxShadow: "none" }}
+									>
+										升级或续费
+									</Button>
+									<Button
+										variant="outlined"
+										startIcon={<AccountBalanceWalletRounded />}
+										onClick={() => void openRechargePage()}
+										sx={{ flex: 1, height: 40, fontWeight: 700 }}
+									>
+										余额充值
+									</Button>
+								</Stack>
 								<Button
 									variant="outlined"
 									startIcon={<SupportAgentRounded />}

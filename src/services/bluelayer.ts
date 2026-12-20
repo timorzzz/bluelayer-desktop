@@ -3,9 +3,14 @@ import { selectNodeForGroup } from "tauri-plugin-mihomo-api";
 
 import {
 	bluelayerHttpText,
+	cancelBluelayerCheckouts,
+	type CheckoutRequest,
+	type CheckoutWindow,
 	clearManagedSubscription,
 	decryptLocalData,
 	encryptLocalData,
+	finishBluelayerCheckout,
+	getBluelayerCheckouts,
 	getMihomoProxies,
 	hasManagedSubscription,
 	loadManagedSubscription,
@@ -31,6 +36,12 @@ import {
 	type PanelConnectionState,
 } from "@/utils/bluelayer-diagnostics";
 import { parseV1Payload } from "@/utils/bluelayer-payload";
+import {
+	checkoutApplied,
+	checkoutBaseline,
+	paymentConfirmed,
+	sameCheckoutAccount,
+} from "@/utils/panel-checkout";
 import { version as appVersion } from "@root/package.json";
 
 export const BLUELAYER_LOGIN_CONFIG_URL =
@@ -135,6 +146,8 @@ type ResolvedPanel = {
 };
 
 export const panelTitles = {
+	register: "注册账号",
+	forgotPassword: "找回密码",
 	recharge: "余额充值",
 	purchase: "套餐中心",
 	support: "客服中心",
@@ -148,6 +161,7 @@ type PanelState =
 
 type BluelayerState = {
 	panel: PanelState | null;
+	checkoutNotice: "recharged" | "purchased" | "sync-failed" | null;
 	ready: boolean;
 	checking: boolean;
 	authenticated: boolean;
@@ -161,6 +175,7 @@ type BluelayerState = {
 
 const defaultState: BluelayerState = {
 	panel: null,
+	checkoutNotice: null,
 	ready: false,
 	checking: false,
 	authenticated: false,
@@ -294,8 +309,8 @@ async function sessionPanel(session: StoredSession) {
 	return { baseUrl };
 }
 
-async function readUserInfo(baseUrl: string, session: StoredSession) {
-	const result = await v1Get(baseUrl, "/v1/userinfo", session.cookie);
+async function readUserInfo(baseUrl: string, session: StoredSession, freshTimeout?: number) {
+	const result = await v1Get(baseUrl, "/v1/userinfo", session.cookie, freshTimeout);
 	if (result.code === 200 && result.data && typeof result.data === "object" && !Array.isArray(result.data)) {
 		const info = result.data as UserInfo;
 		// Some userinfo responses omit the login-only subscription field.
@@ -725,10 +740,10 @@ export const checkBluelayerNetwork = createPanelPreflight(
 	},
 );
 
-async function v1Get(baseUrl: string, path: string, cookie?: string) {
+async function v1Get(baseUrl: string, path: string, cookie?: string, freshTimeout?: number) {
 	const { text } = await httpText(`${normalizeBaseUrl(baseUrl)}${path}`, {
-		headers: cookie ? { Cookie: cookie } : undefined,
-		timeout: 15000,
+		headers: cookie ? { Cookie: cookie, ...(freshTimeout ? { "Cache-Control": "no-cache" } : {}) } : undefined,
+		timeout: freshTimeout ?? 15000,
 	});
 	return parseV1Payload(text);
 }
@@ -995,6 +1010,7 @@ async function buildRuntimeState(session: StoredSession) {
 }
 
 function clearLocalAccount() {
+	stopCheckoutWatch(state.session);
 	const generation = ++sessionGeneration;
 	cancelLoad?.();
 	bootstrapPromise = null;
@@ -1095,10 +1111,11 @@ export async function loginBluelayer(username: string, password: string) {
 	// response arrives after the new login has begun.
 	const previous = state.session && state.session.username !== username
 		? clearLocalAccount().cleanup : null;
+	if (state.session) stopCheckoutWatch(state.session);
 	const generation = ++sessionGeneration;
 	bootstrapPromise = null;
 	subscriptionRefreshPromise = null;
-	setState({ checking: true, panel: null, resumedFromLightweight: false });
+	setState({ checking: true, panel: null, checkoutNotice: null, resumedFromLightweight: false });
 	try {
 		if (previous) await previous;
 		checkSession(generation);
@@ -1182,6 +1199,19 @@ export async function loginBluelayer(username: string, password: string) {
 	}
 }
 
+async function applyPackageInfo(generation: number, baseUrl: string, current: StoredSession, userInfo: UserInfo) {
+	checkSession(generation);
+	const nextSession = { ...current, panelOrigin: baseUrl, userInfo };
+	await saveStoredSession(nextSession, generation);
+	checkSession(generation);
+	setState({ session: nextSession });
+	await syncPackage(generation, baseUrl, nextSession, true);
+	if (userInfo.noticeOnly) await saveStoredSession(nextSession, generation);
+	checkSession(generation);
+	setState({ session: { ...nextSession }, restoreWarning: undefined });
+	return nextSession;
+}
+
 export async function refreshBluelayerSubscription() {
 	if (subscriptionRefreshPromise) return subscriptionRefreshPromise;
 	const generation = sessionGeneration;
@@ -1193,16 +1223,7 @@ export async function refreshBluelayerSubscription() {
 				throw new BluelayerOperationError("请重新登录", "auth_rejected");
 			const { baseUrl } = await sessionPanel(current);
 			const userInfo = await readUserInfo(baseUrl, current);
-			checkSession(generation);
-			const nextSession = { ...current, panelOrigin: baseUrl, userInfo };
-			await saveStoredSession(nextSession, generation);
-			checkSession(generation);
-			setState({ session: nextSession });
-			await syncPackage(generation, baseUrl, nextSession, true);
-			if (userInfo.noticeOnly) await saveStoredSession(nextSession, generation);
-			checkSession(generation);
-			setState({ session: { ...nextSession }, restoreWarning: undefined });
-			return nextSession;
+			return await applyPackageInfo(generation, baseUrl, current, userInfo);
 		} catch (error) {
 			if (generation === sessionGeneration && classifyBluelayerError(error) === "auth_rejected")
 				await resetAccount(generation);
@@ -1214,7 +1235,162 @@ export async function refreshBluelayerSubscription() {
 	return subscriptionRefreshPromise;
 }
 
+function checkoutOwner(session: StoredSession) {
+	return sessionBinding(session, "checkout:" + session.panelOrigin);
+}
+
+async function prepareCheckout(session: StoredSession, kind: CheckoutRequest["kind"]): Promise<CheckoutRequest> {
+	// An unrelated credit from before the window opened must not look like a
+	// new payment. A transient failure here must not block opening the page.
+	const owner = await checkoutOwner(session);
+	const info = await readUserInfo(session.panelOrigin!, session, 3500).catch(() => null);
+	const before = info && sameCheckoutAccount(session.username, session.userInfo, info)
+		? info : session.userInfo;
+	return { kind, owner, before: checkoutBaseline(before) };
+}
+
+type CheckoutWatch = {
+	owner: string;
+	generation: number;
+	timer?: number;
+	running: boolean;
+	rescan: boolean;
+	orders: Map<string, { receipt: string; paid: boolean; since: number }>;
+};
+
+let checkoutWatch: CheckoutWatch | undefined;
+
+function stopCheckoutWatch(session: StoredSession | null) {
+	if (checkoutWatch) window.clearTimeout(checkoutWatch.timer);
+	checkoutWatch = undefined;
+	if (session?.panelOrigin && session.cookie) {
+		void checkoutOwner(session).then(cancelBluelayerCheckouts).catch(() => {});
+	}
+}
+
+async function checkOrder(baseUrl: string, cookie: string, pid: string) {
+	const { text } = await httpText(`${normalizeBaseUrl(baseUrl)}/payment/status`, {
+		method: "POST",
+		headers: { Cookie: cookie, "Content-Type": "application/x-www-form-urlencoded", "Cache-Control": "no-cache" },
+		body: encodeFormBody({ pid }),
+		timeout: 9000,
+	});
+	return paymentConfirmed(text);
+}
+
+async function checkCheckout(watch: CheckoutWatch, entry: CheckoutWindow) {
+	const current = state.session;
+	const { owner, generation, orders } = watch;
+	const { label, receipt } = entry;
+	if (!receipt || !current?.cookie || !current.panelOrigin) return;
+	const baseUrl = current.panelOrigin;
+	const stale = () => checkoutWatch !== watch || generation !== sessionGeneration ||
+		current !== state.session || Boolean(subscriptionRefreshPromise) ||
+		Date.now() - current.createdAt >= BLUELAYER_SESSION_MAX_AGE;
+	if (stale()) return;
+	let order = orders.get(label);
+	if (order?.receipt !== receipt) {
+		order = { receipt, paid: false, since: Date.now() };
+		orders.set(label, order);
+	}
+	if (receipt.startsWith("order:") && !order.paid) {
+		const pid = /^order:([a-f0-9]{8})$/i.exec(receipt)?.[1];
+		if (!pid || !await checkOrder(baseUrl, current.cookie, pid) || stale()) return;
+		order.paid = true;
+	}
+	const info = await readUserInfo(baseUrl, current, 9000);
+	if (stale() || !sameCheckoutAccount(current.username, current.userInfo, info) ||
+		!checkoutApplied(entry, info, hasPackage(info), order.paid, Date.now() - order.since)) return;
+	// Some new accounts receive their subscription address after their tier.
+	if (entry.kind === "purchase" && !info.pc_sub && Date.now() - order.since < 30000) return;
+
+	// Serialize with manual refresh and focus recovery. The native claim checks
+	// the exact receipt again, including order changes during an HTTP request.
+	const update = (async () => {
+		const claimed = await finishBluelayerCheckout(owner, label, receipt);
+		checkSession(generation);
+		if (!claimed) return current;
+		orders.delete(label);
+		if (entry.kind === "recharge") {
+			const next = { ...current, userInfo: { ...current.userInfo, balance: info.balance } };
+			await saveStoredSession(next, generation);
+			checkSession(generation);
+			setState({ session: next, checkoutNotice: "recharged" });
+			return next;
+		}
+		try {
+			if (!info.pc_sub) {
+				const next = { ...current, userInfo: info };
+				await saveStoredSession(next, generation);
+				checkSession(generation);
+				setState({ session: next, checkoutNotice: "sync-failed" });
+				return next;
+			}
+			const next = await applyPackageInfo(generation, baseUrl, current, info);
+			checkSession(generation);
+			setState({ checkoutNotice: info.noticeOnly ? "sync-failed" : "purchased" });
+			return next;
+		} catch (error) {
+			if (generation === sessionGeneration) setState({ checkoutNotice: "sync-failed" });
+			throw error;
+		}
+	})();
+	subscriptionRefreshPromise = update;
+	try { await update; }
+	finally { if (subscriptionRefreshPromise === update) subscriptionRefreshPromise = null; }
+}
+
+async function pollCheckouts(watch: CheckoutWatch) {
+	if (watch !== checkoutWatch || watch.generation !== sessionGeneration) return;
+	watch.running = true;
+	watch.rescan = false;
+	let delay = 4500;
+	try {
+		const windows: CheckoutWindow[] = await getBluelayerCheckouts(watch.owner);
+		if (!windows.length) delay = 0;
+		else if (!windows.some(entry => entry.receipt)) delay = 1000;
+		for (const label of watch.orders.keys()) {
+			if (!windows.some(entry => entry.label === label)) watch.orders.delete(label);
+		}
+		for (const entry of windows) {
+			if (watch !== checkoutWatch) return;
+			await checkCheckout(watch, entry).catch(() => {});
+		}
+	} catch {
+		// A transient local IPC failure must not discard pending payments.
+	} finally {
+		watch.running = false;
+		if (checkoutWatch === watch) {
+			if (watch.rescan) delay = 1000;
+			if (delay) watch.timer = window.setTimeout(() => pollCheckouts(watch), delay);
+			else checkoutWatch = undefined;
+		}
+	}
+}
+
+function startCheckoutWatch(owner: string, generation: number) {
+	const watch: CheckoutWatch = checkoutWatch ??= { owner, generation, running: false, rescan: false, orders: new Map() };
+	if (watch.running) {
+		watch.rescan = true;
+		return;
+	}
+	window.clearTimeout(watch.timer);
+	watch.timer = window.setTimeout(() => pollCheckouts(watch), 1000);
+}
+
+export function dismissCheckoutNotice() {
+	setState({ checkoutNotice: null });
+}
+
 export function startSubscriptionMaintenance() {
+	// A lightweight wake recreates JS, while external checkout windows survive.
+	// One local query reattaches only if the same login still has a checkout.
+	if (state.session?.panelOrigin && state.session.cookie) {
+		const generation = sessionGeneration;
+		void checkoutOwner(state.session).then(owner => {
+			if (generation === sessionGeneration) startCheckoutWatch(owner, generation);
+		}).catch(() => {});
+	}
 	let timer: number;
 	let stopped = false;
 	let retryAt = 0;
@@ -1326,6 +1502,8 @@ export async function logoutBluelayer() {
 
 async function panelPath(page: PanelPage, baseUrl: string) {
 	switch (page) {
+		case "register": return "/auth/register";
+		case "forgotPassword": return "/password/reset";
 		case "recharge": return "/user/code";
 		case "invite": return "/user/invite";
 		case "purchase": return (await fetchLoginConfig()).purchase_path || "/user/shop";
@@ -1345,17 +1523,30 @@ export async function openPanelPage(page: PanelPage) {
 		const { baseUrl } = await (current ? sessionPanel(current) : resolvePanel());
 		const targetUrl = toAbsoluteUrl(baseUrl, await panelPath(page, baseUrl));
 		checkSession(generation);
-		const sameOrigin = current?.panelOrigin &&
-			new URL(targetUrl).origin === new URL(current.panelOrigin).origin;
-
-		// Native completion includes cookie injection and the final page load.
-		await openBluelayerPanelWindow(
-			targetUrl,
-			`Bluelayer ${panelTitles[page]}`,
-			sameOrigin ? current?.cookie : undefined,
-			current?.panelOrigin,
-			page === "support" ? "support" : "account",
-		);
+		const title = `Bluelayer ${panelTitles[page]}`;
+		if (page === "register" || page === "forgotPassword") {
+			// Public forms share the loading dialog but never receive session data.
+			await openBluelayerPanelWindow(targetUrl, title);
+		} else {
+			const sameOrigin = current?.panelOrigin &&
+				new URL(targetUrl).origin === new URL(current.panelOrigin).origin;
+			const checkout = sameOrigin && current?.cookie && current.panelOrigin &&
+				new URL(targetUrl).protocol === "https:" && (page === "recharge" || page === "purchase")
+				? await prepareCheckout(current, page) : undefined;
+			checkSession(generation);
+			const label = await openBluelayerPanelWindow(
+				targetUrl,
+				title,
+				sameOrigin ? current?.cookie : undefined,
+				current?.panelOrigin,
+				page === "support" ? "support" : "account",
+				checkout,
+			);
+			if (label && checkout) {
+				if (generation === sessionGeneration) startCheckoutWatch(checkout.owner, generation);
+				else await cancelBluelayerCheckouts(checkout.owner);
+			}
+		}
 		if (generation === sessionGeneration) setState({ panel: null });
 	} catch (error) {
 		if (generation !== sessionGeneration) return;
@@ -1377,23 +1568,8 @@ export const openRechargePage = () => openPanelPage("recharge");
 export const openInvitePage = () => openPanelPage("invite");
 export const openSupportPage = () => openPanelPage("support");
 
-export async function openForgotPasswordPage() {
-	const current = state.session;
-	const resolved = await (current ? sessionPanel(current) : resolvePanel());
-	await openBluelayerPanelWindow(
-		toAbsoluteUrl(resolved.baseUrl, "/password/reset"),
-		"\u0042\u006c\u0075\u0065\u006c\u0061\u0079\u0065\u0072 \u627e\u56de\u5bc6\u7801",
-	);
-}
-
-export async function openRegisterPage() {
-	const current = state.session;
-	const resolved = await (current ? sessionPanel(current) : resolvePanel());
-	await openBluelayerPanelWindow(
-		toAbsoluteUrl(resolved.baseUrl, "/auth/register"),
-		"\u0042\u006c\u0075\u0065\u006c\u0061\u0079\u0065\u0072 \u6ce8\u518c",
-	);
-}
+export const openForgotPasswordPage = () => openPanelPage("forgotPassword");
+export const openRegisterPage = () => openPanelPage("register");
 
 export async function fetchPcAlert() {
 	const current = state.session;

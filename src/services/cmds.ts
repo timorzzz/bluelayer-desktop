@@ -171,19 +171,46 @@ export async function patchClashMode(payload: string, preferredProxy?: string) {
 	return confirmed;
 }
 
+export type CheckoutRequest = {
+	owner: string;
+	kind: "recharge" | "purchase";
+	before: {
+		cents: number | null;
+		tier: number | null;
+		expiry: string | null;
+		total: number | null;
+	};
+};
+
+export type CheckoutWindow = Omit<CheckoutRequest, "owner"> & {
+	label: string;
+	receipt: string | null;
+};
+
+export const getBluelayerCheckouts = (owner: string) =>
+	invoke<CheckoutWindow[]>("bluelayer_checkouts", { owner });
+
+export const finishBluelayerCheckout = (owner: string, label: string, receipt: string) =>
+	invoke<boolean>("finish_bluelayer_checkout", { owner, label, receipt });
+
+export const cancelBluelayerCheckouts = (owner: string) =>
+	invoke<void>("cancel_bluelayer_checkouts", { owner });
+
 export async function openBluelayerPanelWindow(
 	url: string,
 	title?: string,
 	cookie?: string,
 	cookieOrigin?: string,
 	mode?: "account" | "support",
+	checkout?: CheckoutRequest,
 ) {
-	return invoke<void>("open_bluelayer_panel_window", {
+	return invoke<string | null>("open_bluelayer_panel_window", {
 		url,
 		title,
 		cookieOrigin,
 		cookie,
 		mode,
+		checkout,
 	});
 }
 

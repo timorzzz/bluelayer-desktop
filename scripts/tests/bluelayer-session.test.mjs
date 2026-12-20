@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import * as diagnostic from "../../src/utils/bluelayer-diagnostics.ts";
 import { parseV1Payload } from "../../src/utils/bluelayer-payload.ts";
+import * as checkout from "../../src/utils/panel-checkout.ts";
 
 const require = createRequire(new URL("../../package.json", import.meta.url));
 const ts = require("typescript");
@@ -42,6 +43,8 @@ const existing = {
 const ok = (v) => ({ status: 200, headers: [], text: JSON.stringify(v) });
 const gate = () => Promise.withResolvers();
 function boot(stored, storage, native = { active: false }) {
+	native.checkouts ??= [];
+	native.closed ??= [];
 	const map = storage ?? new Map([
 		[
 			"bluelayer_login_config_cache_v1",
@@ -70,9 +73,13 @@ function boot(stored, storage, native = { active: false }) {
 		async decryptLocalData(s) {
 			return Buffer.from(s, "base64").toString();
 		},
-		async bluelayerHttpText({ url }) {
+		async bluelayerHttpText({ url, method, body, headers }) {
 			const path = new URL(url).pathname;
 			options.requests.push(path);
+			if (path === "/payment/status") {
+				options.lastStatus = { url, method, body, cookie: headers.Cookie };
+				return options.onStatus();
+			}
 			if (path === "/v1/config") return ok(options.nav);
 			if (path === "/v1/login")
 				return {
@@ -128,6 +135,24 @@ function boot(stored, storage, native = { active: false }) {
 			options.windowCount++;
 			options.windowArgs = args;
 			await options.onOpen?.();
+			const request = args[5];
+			if (!request) return null;
+			const label = "checkout-" + options.windowCount;
+			native.checkouts.push({ ...request, label, receipt: null });
+			return label;
+		},
+		async getBluelayerCheckouts(owner) {
+			return native.checkouts.filter(c => c.owner === owner).map(c => ({ ...c }));
+		},
+		async finishBluelayerCheckout(owner, label, receipt) {
+			const i = native.checkouts.findIndex(c =>
+				c.owner === owner && c.label === label && c.receipt === receipt);
+			if (i < 0) return false;
+			native.closed.push(...native.checkouts.splice(i, 1));
+			return true;
+		},
+		async cancelBluelayerCheckouts(owner) {
+			native.checkouts = native.checkouts.filter(c => c.owner !== owner);
 		},
 	};
 	const localStorage = {
@@ -155,6 +180,7 @@ function boot(stored, storage, native = { active: false }) {
 		},
 		"@/utils/bluelayer-diagnostics": diagnostic,
 		"@/utils/bluelayer-payload": { parseV1Payload },
+		"@/utils/panel-checkout": checkout,
 		"@root/package.json": { version: "1.0.6" },
 	};
 	const events = new Map(), timers = new Map();
@@ -333,17 +359,46 @@ test("logout during link resolution cannot open a window for the previous sessio
 	assert.equal(svc.getBluelayerState().panel, null);
 });
 
-test("registration and password reset keep their separate public flow", async () => {
-	const { svc, options } = boot();
-	await svc.loginBluelayer("fixture", "fake");
-	for (const open of [svc.openRegisterPage, svc.openForgotPasswordPage]) {
-		const pending = open();
+for (const [action, page, path] of [
+	["openRegisterPage", "register", "/auth/register"],
+	["openForgotPasswordPage", "forgotPassword", "/password/reset"],
+]) {
+	test(`${page} shows progress on the login screen until the public form is ready`, async () => {
+		const { svc, options } = boot();
+		const started = gate(), shown = gate();
+		options.onOpen = () => {
+			started.resolve();
+			return shown.promise;
+		};
+		const opening = svc[action]();
+		assert.equal(svc.getBluelayerState().panel.page, page);
+		assert.equal(svc.getBluelayerState().panel.status, "loading");
+		await started.promise;
+		await svc[action]();
+		assert.equal(options.windowCount, 1);
+		assert.deepEqual(options.windowArgs, [panel + path, "Bluelayer " + svc.panelTitles[page]]);
+		assert.equal(svc.getBluelayerState().panel.status, "loading");
+		shown.resolve();
+		await opening;
 		assert.equal(svc.getBluelayerState().panel, null);
-		await pending;
+	});
+
+	test(`${page} retries the public form without sending even an existing session`, async () => {
+		const { svc, options } = boot();
+		await svc.loginBluelayer("fixture", "fake");
+		options.onOpen = () => Promise.reject("panel_timeout");
+		await svc[action]();
+		const failed = svc.getBluelayerState().panel;
+		assert.equal(failed.status, "failed");
+		assert.match(failed.message, /超时/);
 		assert.equal(options.windowArgs[2], undefined);
-		assert.equal(options.windowArgs[4], undefined);
-	}
-});
+		options.onOpen = undefined;
+		await svc.openPanelPage(failed.page);
+		assert.equal(options.windowCount, 2);
+		assert.deepEqual(options.windowArgs, [panel + path, "Bluelayer " + svc.panelTitles[page]]);
+		assert.equal(svc.getBluelayerState().panel, null);
+	});
+}
 
 test("SQL and ISO dates both expire and malformed dates do not admit a paid session", () => {
 	const { svc } = boot();
@@ -852,4 +907,191 @@ test("logout during a local wake read cannot reactivate the previous session", a
 	assert.equal(x.svc.getBluelayerState().authenticated, false);
 	assert.equal(x.map.has(syncKey), false);
 	assert.deepEqual(x.options.queries, afterLogout);
+});
+
+async function pollPayment(x) {
+	const jobs = [...x.timers].filter(([, t]) => [1000, 4500].includes(t.ms));
+	assert.equal(jobs.length, 1, "one checkout timer");
+	const [id, task] = jobs[0];
+	x.timers.delete(id);
+	await task.callback();
+}
+
+async function checkoutFixture(account, action) {
+	const x = boot();
+	x.options.onLogin = () => account;
+	x.options.onInfo = () => ok({ code: 200, data: account });
+	await x.svc.loginBluelayer("fixture", "fake");
+	await x.svc[action]();
+	assert.match(x.native.checkouts[0].owner, /^[a-f0-9]{64}$/);
+	assert.ok(!JSON.stringify(x.native.checkouts).includes("session=test"));
+	return x;
+}
+
+test("payment links and QR orders need exact paid status and a credited balance, never a second login or purchase", async () => {
+	const start = { ...user, balance: "3.90" };
+	const x = await checkoutFixture(start, "openRechargePage");
+	const session = () => x.svc.getBluelayerState();
+	x.options.requests.length = 0;
+	await pollPayment(x);
+	assert.deepEqual(x.options.requests, []);
+	x.native.checkouts[0].receipt = "order:0123Abcd";
+	for (const result of [{ ret: 1, result: false }, { ret: 1, result: 1 }, { ret: 0, result: true }, {}]) {
+		x.options.onStatus = () => ok(result);
+		await pollPayment(x);
+	}
+	assert.deepEqual(x.options.lastStatus, {
+		url: panel + "/payment/status", method: "POST", body: "pid=0123Abcd", cookie: "session=test",
+	});
+	assert.deepEqual(x.options.requests, Array(4).fill("/payment/status"));
+	x.options.onStatus = () => ok({ ret: 1, result: true });
+	await pollPayment(x);
+	assert.equal(x.native.closed.length, 0);
+	for (const data of [{ ...start, balance: 100, username: "other" }, { ...start, balance: "NaN" }, start]) {
+		x.options.onInfo = () => ok({ code: 200, data });
+		await pollPayment(x);
+		assert.equal(session().checkoutNotice, null);
+	}
+	x.options.onInfo = () => ok({ code: 200, data: { ...start, balance: 3.91, class: 0 } });
+	await pollPayment(x);
+	assert.equal(session().checkoutNotice, "recharged");
+	assert.equal(session().session.userInfo.balance, 3.91);
+	assert.equal(session().session.userInfo.class, start.class);
+	assert.equal(x.native.closed.length, 1);
+	assert.equal(x.stats().fetches, 1);
+	assert.equal(x.options.windowCount, 1);
+	assert.equal(x.options.requests.filter(path => path === "/payment/status").length, 5);
+	assert.ok(x.options.requests.every(path => ["/payment/status", "/v1/userinfo"].includes(path)));
+	x.svc.dismissCheckoutNotice();
+	await pollPayment(x);
+	assert.equal(session().checkoutNotice, null);
+	assert.equal(x.timers.size, 0);
+});
+
+test("voucher credit only updates balance, a first package then activates the new routes exactly once", async () => {
+	const free = { username: "fixture", balance: 0, class: 0 };
+	const x = await checkoutFixture(free, "openRechargePage");
+	const funded = { ...free, balance: 30 };
+	x.options.onInfo = () => ok({ code: 200, data: funded });
+	x.native.checkouts[0].receipt = "cash";
+	await pollPayment(x);
+	assert.equal(x.svc.getBluelayerState().checkoutNotice, "recharged");
+	assert.equal(x.stats().fetches, 0);
+	x.svc.dismissCheckoutNotice();
+	await x.svc.openPurchasePage();
+	x.native.checkouts[0].receipt = "purchase";
+	await pollPayment(x);
+	assert.equal(x.native.closed.length, 1);
+	x.options.onInfo = () => ok({ code: 200, data: { ...user, pc_sub: undefined } });
+	await pollPayment(x);
+	assert.equal(x.stats().fetches, 0);
+	x.options.onInfo = () => ok({ code: 200, data: { ...user, balance: 10, traffic: { total: 100, used: 1 } } });
+	await pollPayment(x);
+	const state = x.svc.getBluelayerState();
+	assert.equal(state.checkoutNotice, "purchased");
+	assert.equal(state.session.userInfo.balance, 10);
+	assert.equal(state.session.userInfo.traffic.total, 100);
+	assert.equal(x.svc.canUseBluelayer(state.session), true);
+	assert.equal(x.native.closed.length, 2);
+	await pollPayment(x);
+	assert.equal(x.stats().fetches, 1);
+	assert.ok(!JSON.stringify([...x.map]).includes("checkout-"));
+});
+
+test("same-tier renewal waits for entitlement changes and retries reads, ignoring consumption and unrelated accounts", async () => {
+	const account = { ...user, balance: 30, traffic: { used: 1, total: 100 } };
+	const x = await checkoutFixture(account, "openPurchasePage");
+	x.native.checkouts[0].receipt = "purchase";
+	x.options.onInfo = () => { throw new Error("offline"); };
+	await pollPayment(x);
+	for (const data of [
+		{ ...account, balance: 0, traffic: { used: 15, total: 100 } },
+		{ ...account, username: "other", class: 2 },
+		{ ...account, class: 0 },
+	]) {
+		x.options.onInfo = () => ok({ code: 200, data });
+		await pollPayment(x);
+	}
+	assert.equal(x.native.closed.length, 0);
+	assert.equal(x.stats().fetches, 1);
+	const renewal = { ...account, balance: 0, class_expire: "2100-01-01 23:59:59" };
+	x.options.onInfo = () => ok({ code: 200, data: renewal });
+	await pollPayment(x);
+	assert.equal(x.stats().fetches, 2);
+	assert.equal(x.svc.getBluelayerState().session.userInfo.class_expire, renewal.class_expire);
+	assert.equal(x.native.closed.length, 1);
+	assert.equal(x.svc.getBluelayerState().checkoutNotice, "purchased");
+});
+
+test("an identical active plan with a purchase receipt waits for settlement and a debit", () => {
+	const before = checkout.checkoutBaseline({ ...user, balance: 30 });
+	const entry = { before, kind: "purchase", receipt: "purchase" };
+	const info = { ...user, balance: 10 };
+	assert.equal(checkout.checkoutApplied(entry, info, true, false, 2000), false);
+	assert.equal(checkout.checkoutApplied(entry, info, true, false, 30000), true);
+	assert.equal(checkout.checkoutApplied({ ...entry, receipt: null }, info, true, false, 31000), false);
+	assert.equal(checkout.checkoutApplied(entry, { ...user, balance: 30 }, true, false, 31000), false);
+});
+
+test("a cancelled checkout stops without requests, a replaced order cannot claim the current window", async () => {
+	const x = await checkoutFixture({ ...user, balance: 0 }, "openRechargePage");
+	x.native.checkouts[0].receipt = "order:0123abcd";
+	x.options.onStatus = () => ok({ ret: 1, result: true });
+	x.options.onInfo = () => {
+		x.native.checkouts[0].receipt = "order:4567abcd";
+		return ok({ code: 200, data: { ...user, balance: 15 } });
+	};
+	await pollPayment(x);
+	assert.equal(x.native.closed.length, 0);
+	assert.equal(x.svc.getBluelayerState().checkoutNotice, null);
+	x.native.checkouts.length = 0;
+	x.options.requests.length = 0;
+	await pollPayment(x);
+	assert.deepEqual(x.options.requests, []);
+	assert.equal(x.timers.size, 0);
+});
+
+test("logout during receipt verification prevents late checkout effects", async () => {
+	const x = await checkoutFixture({ ...user, balance: 0 }, "openRechargePage");
+	x.native.checkouts[0].receipt = "paid:0123abcd";
+	const pending = gate(), started = gate();
+	x.options.onInfo = () => { started.resolve(); return pending.promise; };
+	const busy = pollPayment(x);
+	await started.promise;
+	await x.svc.logoutBluelayer();
+	pending.resolve(ok({ code: 200, data: { ...user, balance: 10 } }));
+	await busy;
+	assert.equal(x.svc.getBluelayerState().checkoutNotice, null);
+	assert.equal(x.native.closed.length, 0);
+	assert.equal(x.map.has(key), false);
+	assert.equal(x.timers.size, 0);
+});
+
+test("pending checkout survives lightweight recreation without repeating login or route loading", async () => {
+	const first = await checkoutFixture({ ...user, balance: 1 }, "openRechargePage");
+	const x = recreateLightweightWindow(first);
+	assert.ok(await x.svc.resumeLightweightSession());
+	const stop = x.svc.startSubscriptionMaintenance();
+	for (let i = 0; i < 50 && x.timers.size < 3; i++) await new Promise(r => setTimeout(r, 5));
+	x.native.checkouts[0].receipt = "cash";
+	x.options.onInfo = () => ok({ code: 200, data: { ...user, balance: 2 } });
+	await pollPayment(x);
+	assert.deepEqual(x.options.requests, ["/v1/userinfo"]);
+	assert.equal(x.stats().fetches, 0);
+	assert.equal(x.svc.getBluelayerState().checkoutNotice, "recharged");
+	stop();
+});
+
+test("a route activation failure leaves the confirmed plan visible and offers a manual retry", async () => {
+	const x = await checkoutFixture(user, "openPurchasePage");
+	x.native.checkouts[0].receipt = "purchase";
+	x.options.rejectLoad = true;
+	x.options.onInfo = () => ok({ code: 200, data: { ...user, class: 3 } });
+	await pollPayment(x);
+	assert.equal(x.svc.getBluelayerState().checkoutNotice, "sync-failed");
+	assert.equal(x.svc.getBluelayerState().session.userInfo.class, 3);
+	assert.equal(x.native.closed.length, 1);
+	x.options.rejectLoad = false;
+	await x.svc.refreshBluelayerSubscription();
+	assert.equal(x.stats().activated, 2);
 });

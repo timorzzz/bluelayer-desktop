@@ -5,6 +5,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Url, WebviewUrl, WebviewWindowBuilder, webview::PageLoadEvent};
 use tokio::sync::mpsc;
 
+pub mod checkout;
+
 pub(crate) const PANEL_WINDOW_PREFIX: &str = "bluelayer-panel-";
 const LOAD_TIMEOUT: Duration = Duration::from_secs(18);
 
@@ -92,7 +94,8 @@ pub async fn open_bluelayer_panel_window(
     cookie: Option<String>,
     cookie_origin: Option<String>,
     mode: Option<String>,
-) -> CmdResult {
+    checkout: Option<checkout::Request>,
+) -> CmdResult<Option<String>> {
     let target = Url::parse(&url).stringify_err()?;
     if !matches!(target.scheme(), "http" | "https") {
         return Err("unsupported_panel_url".into());
@@ -100,21 +103,35 @@ pub async fn open_bluelayer_panel_window(
     let script = cookie_script(&target, cookie.as_deref(), cookie_origin.as_deref());
     let support = mode.as_deref() == Some("support");
     let label = format!("{PANEL_WINDOW_PREFIX}{}", nanoid!(8));
+    let watched = checkout
+        .filter(|_| mode.as_deref() == Some("account") && script.is_some())
+        .and_then(|request| checkout::Checkout::new(request, &label));
     // This command is asynchronous. Tauri dispatches creation to the event
     // loop. Load the external page directly, without booting a second app.
-    let builder = WebviewWindowBuilder::new(&app_handle, label, WebviewUrl::External(target.clone()))
-        .devtools(false)
-        .title(title.unwrap_or_else(|| "Bluelayer".into()))
-        .inner_size(1180.0, 820.0)
-        .min_inner_size(960.0, 680.0)
-        .disable_drag_drop_handler()
-        .center();
+    let builder = WebviewWindowBuilder::new(
+        &app_handle,
+        label.clone(),
+        WebviewUrl::External(target.clone()),
+    )
+    .devtools(false)
+    .title(title.unwrap_or_else(|| "Bluelayer".into()))
+    .inner_size(1180.0, 820.0)
+    .min_inner_size(960.0, 680.0)
+    .disable_drag_drop_handler()
+    .center();
 
-    // Registration and password reset have no loading dialog or session.
-    if mode.is_none() && script.is_none() {
-        builder.build().stringify_err()?;
-        return Ok(());
-    }
+    let builder = if let Some(pending) = &watched {
+        let marker = format!("bl-checkout-{}-", nanoid!(21));
+        builder
+            .initialization_script(pending.script(&target, &marker))
+            .on_document_title_changed(move |panel, title| {
+                if let Some(hint) = title.strip_prefix(&marker) {
+                    checkout::observe(panel.label(), hint);
+                }
+            })
+    } else {
+        builder
+    };
 
     let (events, receiver) = mpsc::unbounded_channel();
     let window = builder
@@ -128,16 +145,38 @@ pub async fn open_bluelayer_panel_window(
         .build()
         .stringify_err()?;
 
-    let load = wait_for_page(&target, support, script, receiver, |js| window.eval(js).stringify_err());
+    let tracked = watched.is_some();
+    if tracked {
+        let label = label.clone();
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                checkout::closed(&label, false);
+            }
+        });
+    }
+    let load = wait_for_page(&target, support, script, receiver, |js| {
+        window.eval(js).stringify_err()
+    });
     let result = match tokio::time::timeout(LOAD_TIMEOUT, load).await {
-        Ok(Ok(())) => window.show().and_then(|_| window.set_focus()).stringify_err(),
+        Ok(Ok(())) => {
+            if let Some(pending) = watched {
+                pending.register();
+            }
+            window
+                .show()
+                .and_then(|_| window.set_focus())
+                .stringify_err()
+        }
         Ok(Err(error)) => Err(error),
         Err(_) => Err("panel_timeout".into()),
     };
     if result.is_err() {
+        if tracked {
+            checkout::closed(&label, true);
+        }
         let _ = window.destroy();
     }
-    result
+    result.map(|_| tracked.then_some(label))
 }
 
 #[cfg(test)]
@@ -160,6 +199,29 @@ mod tests {
         assert!(cookie_script(&target, fixture, Some("https://panel.example.test:8443")).is_none());
         let http = Url::parse("http://panel.example.test").unwrap();
         assert!(cookie_script(&http, fixture, Some(http.as_str())).is_none());
+    }
+
+    #[tokio::test]
+    async fn public_forms_wait_for_the_first_real_page_without_injecting_or_reloading() {
+        for path in ["/auth/register", "/password/reset"] {
+            let target = panel().join(path).unwrap();
+            let (send, receive) = mpsc::unbounded_channel();
+            send.send((Finished, Url::parse("about:blank").unwrap()))
+                .unwrap();
+            send.send((Started, target.clone())).unwrap();
+            let load = wait_for_page(&target, false, None, receive, |_| {
+                panic!("public form injection")
+            });
+            tokio::pin!(load);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), &mut load)
+                    .await
+                    .is_err()
+            );
+            send.send((Finished, target.clone())).unwrap();
+            drop(send);
+            load.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -197,7 +259,8 @@ mod tests {
             send.send((Started, target.clone())).unwrap();
             send.send((Finished, login)).unwrap();
             drop(send);
-            let result = wait_for_page(&target, false, Some("test".into()), receive, |_| Ok(())).await;
+            let result =
+                wait_for_page(&target, false, Some("test".into()), receive, |_| Ok(())).await;
             assert_eq!(result.unwrap_err().as_str(), "panel_auth_required");
         }
     }
@@ -207,12 +270,17 @@ mod tests {
         let other = Url::parse("https://help.example.test/chat").unwrap();
         for (support, with_session) in [(true, false), (true, true), (false, true)] {
             let (send, receive) = mpsc::unbounded_channel();
-            send.send((Finished, Url::parse("about:blank").unwrap())).unwrap();
+            send.send((Finished, Url::parse("about:blank").unwrap()))
+                .unwrap();
             send.send((Finished, other.clone())).unwrap();
             drop(send);
-            let result = wait_for_page(&panel(), support, with_session.then(|| "test".into()), receive, |_| {
-                panic!("no injection on external pages")
-            })
+            let result = wait_for_page(
+                &panel(),
+                support,
+                with_session.then(|| "test".into()),
+                receive,
+                |_| panic!("no injection on external pages"),
+            )
             .await;
             assert_eq!(result.is_ok(), support);
         }

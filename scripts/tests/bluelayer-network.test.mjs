@@ -7,6 +7,7 @@ import ts from "typescript";
 
 import * as diagnostics from "../../src/utils/bluelayer-diagnostics.ts";
 import { parseV1Payload } from "../../src/utils/bluelayer-payload.ts";
+import * as checkout from "../../src/utils/panel-checkout.ts";
 
 const {
 	BluelayerOperationError,
@@ -155,6 +156,7 @@ function loadService(http, entries = []) {
 		},
 		"@/utils/bluelayer-diagnostics": diagnostics,
 		"@/utils/bluelayer-payload": { parseV1Payload },
+		"@/utils/panel-checkout": checkout,
 		"@root/package.json": { version: "1.0.6" },
 	};
 	const module = { exports: {} };
