@@ -15,7 +15,7 @@ import { useLockFn } from 'ahooks'
 import type { Ref } from 'react'
 import { useImperativeHandle, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { closeAllConnections, upgradeCore } from 'tauri-plugin-mihomo-api'
+import { upgradeCore } from 'tauri-plugin-mihomo-api'
 
 import { BaseDialog, DialogRef } from '@/components/base'
 import { useClash, useClashInfo } from '@/hooks/use-clash'
@@ -26,15 +26,19 @@ import { showNotice } from '@/services/notice-service'
 const VALID_CORE = [
   {
     name: 'Mihomo',
-    core: 'verge-mihomo',
+    core: 'bluelayer-mihomo',
+    legacyCore: 'verge-mihomo',
     chipKey: 'settings.modals.clashCore.variants.release',
   },
   {
     name: 'Mihomo Alpha',
-    core: 'verge-mihomo-alpha',
+    core: 'bluelayer-mihomo-alpha',
+    legacyCore: 'verge-mihomo-alpha',
     chipKey: 'settings.modals.clashCore.variants.alpha',
   },
-]
+] as const
+
+type ClashCore = (typeof VALID_CORE)[number]['core']
 
 export function ClashCoreViewer({ ref }: { ref?: Ref<DialogRef> }) {
   const { t } = useTranslation()
@@ -46,38 +50,34 @@ export function ClashCoreViewer({ ref }: { ref?: Ref<DialogRef> }) {
   const [open, setOpen] = useState(false)
   const [upgrading, setUpgrading] = useState(false)
   const [restarting, setRestarting] = useState(false)
-  const [changingCore, setChangingCore] = useState<string | null>(null)
+  const [changingCore, setChangingCore] = useState<ClashCore | null>(null)
 
   useImperativeHandle(ref, () => ({
     open: () => setOpen(true),
     close: () => setOpen(false),
   }))
 
-  const { clash_core = 'verge-mihomo' } = verge ?? {}
+  const savedCore = verge?.clash_core?.trim()
+  const selectedCore =
+    VALID_CORE.find(
+      ({ core, legacyCore }) => savedCore === core || savedCore === legacyCore,
+    )?.core ?? VALID_CORE[0].core
 
-  const onCoreChange = useLockFn(async (core: string) => {
-    if (core === clash_core) return
+  const onCoreChange = useLockFn(async (core: ClashCore) => {
+    if (core === selectedCore) return
 
     try {
       setChangingCore(core)
-      closeAllConnections()
       const errorMsg = await changeClashCore(core)
-
-      if (errorMsg) {
-        showNotice.error(errorMsg)
-        setChangingCore(null)
-        return
-      }
+      // Returned errors are already displayed by config_core::change_error.
+      if (errorMsg !== null) return
 
       mutateVerge()
-      setTimeout(async () => {
-        invalidateClashConfig()
-        mutateVersion()
-        setChangingCore(null)
-      }, 500)
+      await Promise.all([invalidateClashConfig(), mutateVersion()])
     } catch (err) {
-      setChangingCore(null)
       showNotice.error(err)
+    } finally {
+      setChangingCore(null)
     }
   })
 
@@ -138,7 +138,7 @@ export function ClashCoreViewer({ ref }: { ref?: Ref<DialogRef> }) {
               startIcon={<RestartAltRounded />}
               loadingPosition="start"
               loading={restarting}
-              disabled={upgrading}
+              disabled={upgrading || changingCore !== null}
               onClick={onRestart}
             >
               {t('shared.actions.restart')}
@@ -163,7 +163,7 @@ export function ClashCoreViewer({ ref }: { ref?: Ref<DialogRef> }) {
         {VALID_CORE.map((each) => (
           <ListItemButton
             key={each.core}
-            selected={each.core === clash_core}
+            selected={each.core === selectedCore}
             onClick={() => onCoreChange(each.core)}
             disabled={changingCore !== null || restarting || upgrading}
           >

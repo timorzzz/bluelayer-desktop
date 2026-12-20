@@ -2,7 +2,7 @@ name: Verify desktop memory and lightweight sessions
 on:
   workflow_dispatch:
   push:
-    branches: ['development/desktop-1.0.7-beta.6', 'development/desktop-1.0.7-beta.7']
+    branches: ['development/desktop-1.0.7-beta.6', 'development/desktop-1.0.7-beta.7', 'development/desktop-1.0.7-beta.8']
 permissions:
   contents: read
 concurrency:
@@ -96,6 +96,11 @@ jobs:
         run: |
           cargo test --locked -p bluelayer-core-snapshot --lib
           node scripts/tests/core-snapshot-smoke.mjs "$BLUELAYER_BUILD_TARGET"
+      - name: Check single-shot background service probes
+        if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
+        env:
+          BLUELAYER_TEST_NO_SERVICE: '1'
+        run: cargo test --locked -p clash_verge_service_ipc --features client --lib --target "$BLUELAYER_BUILD_TARGET" availability_probe
       - name: Verify platform, service and real routing regressions
         id: native
         if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
@@ -106,7 +111,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="node $(cygpath -am scripts/windows-test-manifest.mjs)"
           fi
-          cargo test --locked --target "$BLUELAYER_BUILD_TARGET" -p bluelayer --no-default-features --lib -- memory core::manager::input::tests cmd::panel::tests module::lightweight_session::tests
+          cargo test --locked --target "$BLUELAYER_BUILD_TARGET" -p bluelayer --no-default-features --lib -- memory core::manager::input::tests cmd::panel::tests module::lightweight_session::tests cmd::core_snapshot::tests core::manager::switch::tests
       - name: Save compilation cache for subsequent source checks
         if: ${{ !cancelled() && steps.native.outcome != 'skipped' && steps.rust_cache.outputs.cache-hit != 'true' && steps.rust_cache.outputs.cache-primary-key != '' }}
         uses: actions/cache/save@v4

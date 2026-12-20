@@ -3,6 +3,7 @@ mod config;
 pub(super) mod input;
 mod lifecycle;
 mod state;
+mod switch;
 
 use anyhow::Result;
 use arc_swap::{ArcSwap, ArcSwapOption};

@@ -54,9 +54,12 @@ standalone = [
 ]
 client = [
     "kode-bridge/client",
+    "dep:platform_lib",
+    "http",
     "anyhow",
     "log",
     "tokio",
+    "tokio/net",
     "once_cell",
     "serde_json",
     "response",

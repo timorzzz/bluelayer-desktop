@@ -1,13 +1,11 @@
 use super::{CoreManager, RunningMode, choices::SavedChoices};
-use crate::cmd::StringifyErr as _;
-use crate::config::{Config, IVerge};
+use crate::config::Config;
 use crate::core::handle::Handle;
 use crate::core::manager::CLASH_LOGGER;
 use crate::core::service::{SERVICE_MANAGER, ServiceStatus};
 use anyhow::Result;
 use clash_verge_logging::{Type, logging};
 use scopeguard::defer;
-use smartstring::alias::String;
 use tauri_plugin_clash_verge_sysinfo;
 
 impl CoreManager {
@@ -20,6 +18,12 @@ impl CoreManager {
     }
 
     async fn start_inner(&self) -> Result<()> {
+        let core = Config::verge().await.latest_arc().get_valid_clash_core();
+        let yaml = Config::runtime_yaml().await?;
+        self.start_named(&core, &yaml).await
+    }
+
+    pub(super) async fn start_named(&self, core: &str, yaml: &str) -> Result<()> {
         defer! {
             self.after_core_process();
         }
@@ -27,8 +31,8 @@ impl CoreManager {
         let mode = self.prepare_startup().await;
         anyhow::ensure!(!Handle::global().is_exiting(), "Application is exiting");
         match mode {
-            RunningMode::Service => self.start_core_by_service().await,
-            RunningMode::NotRunning | RunningMode::Sidecar => self.start_core_by_sidecar().await,
+            RunningMode::Service => self.start_core_by_service(core, yaml).await,
+            RunningMode::NotRunning | RunningMode::Sidecar => self.start_core_by_sidecar(core, yaml).await,
         }
     }
 
@@ -37,7 +41,7 @@ impl CoreManager {
         self.stop_inner().await
     }
 
-    async fn stop_inner(&self) -> Result<()> {
+    pub(super) async fn stop_inner(&self) -> Result<()> {
         CLASH_LOGGER.clear_logs().await;
         defer! {
             self.after_core_process();
@@ -63,23 +67,6 @@ impl CoreManager {
         logging!(info, Type::Core, "Restarting core");
         self.stop_inner().await?;
         self.start_inner().await
-    }
-
-    pub async fn change_core(&self, clash_core: &String) -> Result<(), String> {
-        if !IVerge::VALID_CLASH_CORES.contains(&clash_core.as_str()) {
-            return Err(format!("Invalid clash core: {}", clash_core).into());
-        }
-
-        Config::verge().await.edit_draft(|d| {
-            d.clash_core = Some(clash_core.to_owned());
-        });
-        Config::verge().await.apply();
-
-        let verge_data = Config::verge().await.latest_arc();
-        verge_data.save_file().await.map_err(|e| e.to_string())?;
-
-        self.update_config().await.stringify_err()?;
-        Ok(())
     }
 
     async fn prepare_startup(&self) -> RunningMode {

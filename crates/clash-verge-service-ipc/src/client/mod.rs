@@ -15,6 +15,11 @@ use crate::{
     core::structure::{JsonConvert, Response},
 };
 
+mod availability_probe;
+#[cfg(unix)]
+pub use availability_probe::service_without_endpoint;
+pub use availability_probe::{ServiceAvailability, probe_availability};
+
 static CLIENT_CONFIG: Lazy<Arc<RwLock<Option<IpcConfig>>>> = Lazy::new(|| Arc::new(RwLock::new(None)));
 
 static IPC_AUTH_HEADER_KEY: &str = "X-IPC-Magic";

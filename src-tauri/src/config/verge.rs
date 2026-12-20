@@ -296,6 +296,16 @@ impl IVerge {
     /// 有效的clash核心名称
     pub const VALID_CLASH_CORES: &'static [&'static str] = &["bluelayer-mihomo", "bluelayer-mihomo-alpha"];
 
+    /// Both saved preferences and live IPC commands use the same strict allowlist.
+    pub(crate) fn canonical_core(name: &str) -> Option<&'static str> {
+        let name = match name.trim() {
+            "verge-mihomo" => "bluelayer-mihomo",
+            "verge-mihomo-alpha" => "bluelayer-mihomo-alpha",
+            name => name,
+        };
+        Self::VALID_CLASH_CORES.iter().copied().find(|&id| id == name)
+    }
+
     fn migrate_legacy_port(port: &mut Option<u16>, legacy: u16, isolated: u16) -> bool {
         if *port == Some(legacy) {
             *port = Some(isolated);
@@ -352,50 +362,9 @@ impl IVerge {
             Err(_) => Self::template(),
         };
 
-        let mut needs_fix = false;
-
-        if let Some(ref core) = config.clash_core {
-            let core_str = core.trim();
-            if core_str == "verge-mihomo-alpha" {
-                logging!(
-                    info,
-                    Type::Config,
-                    "检测到旧的 clash_core 配置 '{}', 将自动迁移为 'bluelayer-mihomo-alpha'",
-                    core
-                );
-                config.clash_core = Some("bluelayer-mihomo-alpha".into());
-                needs_fix = true;
-            } else if core_str == "verge-mihomo" {
-                logging!(
-                    info,
-                    Type::Config,
-                    "检测到旧的 clash_core 配置 '{}', 将自动迁移为 'bluelayer-mihomo'",
-                    core
-                );
-                config.clash_core = Some("bluelayer-mihomo".into());
-                needs_fix = true;
-            } else if core_str.is_empty() || !Self::VALID_CLASH_CORES.contains(&core_str) {
-                logging!(
-                    warn,
-                    Type::Config,
-                    "启动时发现无效的clash_core配置: '{}', 将自动修正为 'bluelayer-mihomo'",
-                    core
-                );
-                config.clash_core = Some("bluelayer-mihomo".into());
-                needs_fix = true;
-            }
-        } else {
-            logging!(
-                info,
-                Type::Config,
-                "启动时发现未配置clash_core, 将设置为默认值 'bluelayer-mihomo'"
-            );
-            config.clash_core = Some("bluelayer-mihomo".into());
-            needs_fix = true;
-        }
-
-        // 修正后保存配置
-        if needs_fix {
+        let core = config.get_valid_clash_core();
+        if config.clash_core.as_ref() != Some(&core) {
+            config.clash_core = Some(core);
             logging!(info, Type::Config, "正在保存修正后的配置文件...");
             help::save_yaml(&config_path, &config, Some("# Clash Verge Config")).await?;
             logging!(info, Type::Config, "配置文件修正完成，需要重新加载配置");
@@ -427,7 +396,11 @@ impl IVerge {
     }
 
     pub fn get_valid_clash_core(&self) -> String {
-        self.clash_core.clone().unwrap_or_else(|| "bluelayer-mihomo".into())
+        self.clash_core
+            .as_deref()
+            .and_then(Self::canonical_core)
+            .unwrap_or("bluelayer-mihomo")
+            .into()
     }
 
     pub async fn new() -> Self {

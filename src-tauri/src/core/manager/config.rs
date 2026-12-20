@@ -153,7 +153,7 @@ impl CoreManager {
     }
 }
 
-async fn confirm_runtime(socket: &str, expected: &Mapping, timeout: Duration) -> Result<()> {
+pub(super) async fn confirm_runtime(socket: &str, expected: &Mapping, timeout: Duration) -> Result<()> {
     tokio::time::timeout(timeout, async {
         loop {
             if let Ok(general) = read_snapshot_at(socket, CoreSnapshotKind::Config).await

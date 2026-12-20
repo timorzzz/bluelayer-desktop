@@ -1,6 +1,5 @@
 use super::{CLASH_LOGGER, CoreManager, RunningMode, input};
 use crate::{
-    config::Config,
     core::{handle, service},
     logging,
     utils::dirs,
@@ -130,17 +129,15 @@ impl CoreManager {
         }
     }
 
-    pub(super) async fn start_core_by_sidecar(&self) -> Result<()> {
+    pub(super) async fn start_core_by_sidecar(&self, clash_core: &str, yaml: &str) -> Result<()> {
         logging!(info, Type::Core, "Starting core in sidecar mode");
-        let yaml = Config::runtime_yaml().await?;
-        let clash_core = Config::verge().await.latest_arc().get_valid_clash_core();
-        let command = handle::Handle::app_handle().shell().sidecar(clash_core.as_str())?;
+        let command = handle::Handle::app_handle().shell().sidecar(clash_core)?;
         let path = dirs::ipc_path()?;
         #[cfg(unix)]
         clash_verge_service_ipc::ensure_ipc_idle(&path).await?;
         let endpoint = dirs::path_to_str(&path)?;
         let command = input::core_command(command.into(), &dirs::app_home_dir()?, Some(endpoint));
-        let child = input::spawn_with_config(command, &yaml).await?;
+        let child = input::spawn_with_config(command, yaml).await?;
         logging!(trace, Type::Core, "Sidecar started with PID: {:?}", child.id());
         let mode = Arc::new(RunningMode::Sidecar);
         let child = Sidecar::monitor(child, self, Arc::clone(&mode)).ready(endpoint).await?;
@@ -164,11 +161,10 @@ impl CoreManager {
         Ok(())
     }
 
-    pub(super) async fn start_core_by_service(&self) -> Result<()> {
+    pub(super) async fn start_core_by_service(&self, clash_core: &str, yaml: &str) -> Result<()> {
         logging!(info, Type::Core, "Starting core in service mode");
-        let yaml = Config::runtime_yaml().await?;
-        input::require_config(&yaml)?;
-        service::run_core_by_service(&yaml).await?;
+        input::require_config(yaml)?;
+        service::run_core_by_service(clash_core, yaml).await?;
         self.set_running_mode(RunningMode::Service);
         Ok(())
     }

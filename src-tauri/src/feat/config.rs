@@ -290,10 +290,11 @@ async fn process_terminated_flags(update_flags: UpdateFlags, patch: &IVerge) -> 
     Ok(())
 }
 
+// Settings, tray, hotkeys and core switches share a single preferences draft.
+pub(crate) static VERGE_PATCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub async fn patch_verge(patch: &IVerge, not_save_file: bool) -> Result<()> {
-    // The draft is shared by settings, tray and hotkey commands until apply/discard.
-    static PATCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = PATCH_LOCK.lock().await;
+    let _guard = VERGE_PATCH_LOCK.lock().await;
     Config::verge().await.edit_draft(|d| d.patch_config(patch));
 
     let update_flags = determine_update_flags(patch);

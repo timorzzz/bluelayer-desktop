@@ -230,6 +230,11 @@ impl CoreConfigValidator {
     }
 
     pub async fn validate_runtime_yaml(&self, yaml: &str) -> Result<(bool, String)> {
+        let core = Config::verge().await.latest_arc().get_valid_clash_core();
+        self.validate_for_core(&core, yaml).await
+    }
+
+    pub(super) async fn validate_for_core(&self, core: &str, yaml: &str) -> Result<(bool, String)> {
         // Serialize concurrent requests. A busy validator must not report success
         // for an untested snapshot.
         let _guard = self.validation.lock().await;
@@ -237,8 +242,7 @@ impl CoreConfigValidator {
         if handle::Handle::global().is_exiting() {
             anyhow::bail!("Cannot validate configuration while exiting");
         }
-        let clash_core = Config::verge().await.latest_arc().get_valid_clash_core();
-        let command = handle::Handle::app_handle().shell().sidecar(clash_core.as_str())?;
+        let command = handle::Handle::app_handle().shell().sidecar(core)?;
         let command = input::core_command(command.into(), &dirs::app_home_dir()?, None);
         if input::validate(command, yaml).await? {
             Ok((true, String::new()))

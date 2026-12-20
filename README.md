@@ -1,6 +1,6 @@
 # Bluelayer 桌面客户端
 
-Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前测试版为 `v1.0.7-beta.7`。`v1.0.7-beta.4` 已由维护者确认在三个平台运行稳定。
+Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前源码为 `v1.0.7-beta.8`，已发布的测试安装包仍为 `v1.0.7-beta.7`。`v1.0.7-beta.4` 已由维护者确认在三个平台运行稳定。
 
 ## 1.0.7-beta.7 测试安装包
 

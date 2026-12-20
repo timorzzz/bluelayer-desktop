@@ -1,6 +1,5 @@
 use crate::{
-    config::Config,
-    core::{logger::Logger, tray::Tray},
+    core::{logger::Logger, service_diagnostics, tray::Tray},
     utils::dirs,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -514,12 +513,8 @@ fn force_reinstall_service() -> Result<()> {
 }
 
 /// 尝试使用服务启动core
-pub(super) async fn start_with_existing_service(config_yaml: &str) -> Result<()> {
+pub(super) async fn start_with_existing_service(clash_core: &str, config_yaml: &str) -> Result<()> {
     logging!(info, Type::Service, "尝试使用现有服务启动核心");
-
-    let verge_config = Config::verge().await;
-    let clash_core = verge_config.latest_arc().get_valid_clash_core();
-    drop(verge_config);
 
     let bin_ext = if cfg!(windows) { ".exe" } else { "" };
     let bin_path = current_exe()?.with_file_name(format!("{clash_core}{bin_ext}"));
@@ -558,14 +553,14 @@ pub(crate) async fn sync_service_runtime(config_yaml: &str) -> Result<()> {
 }
 
 // 以服务启动core
-pub(super) async fn run_core_by_service(config_yaml: &str) -> Result<()> {
+pub(super) async fn run_core_by_service(clash_core: &str, config_yaml: &str) -> Result<()> {
     anyhow::ensure!(!config_yaml.trim().is_empty(), "运行配置为空");
     logging!(info, Type::Service, "正在尝试通过服务启动核心");
 
     SERVICE_MANAGER.lock().await.refresh().await?;
 
     logging!(info, Type::Service, "服务已运行且版本匹配，直接使用");
-    start_with_existing_service(config_yaml).await
+    start_with_existing_service(clash_core, config_yaml).await
 }
 
 pub(super) async fn get_clash_logs_by_service() -> Result<Vec<CompactString>> {
@@ -603,15 +598,32 @@ pub(crate) async fn stop_core_by_service() -> Result<()> {
     Ok(())
 }
 
-/// 检查服务是否正在运行
-pub async fn is_service_available() -> Result<()> {
-    // A Windows named pipe is not a filesystem entry. Verify the IPC handshake instead.
-    #[cfg(unix)]
-    Path::new(clash_verge_service_ipc::IPC_PATH).metadata()?;
-    tokio::time::timeout(Duration::from_millis(750), clash_verge_service_ipc::connect())
+/// Background probes must not enter the retry loop used by installation and core control.
+pub async fn is_service_available() -> Result<bool> {
+    let probe = async {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            match Path::new(clash_verge_service_ipc::IPC_PATH).symlink_metadata() {
+                Ok(metadata) => anyhow::ensure!(metadata.file_type().is_socket(), "Unexpected service IPC file"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return clash_verge_service_ipc::service_without_endpoint().await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        clash_verge_service_ipc::probe_availability().await
+    };
+    tokio::time::timeout(Duration::from_millis(750), probe)
         .await
-        .context("Service IPC availability check timed out")??;
-    Ok(())
+        .context("Service IPC availability check timed out")
+        .and_then(|result| result)
+        .map(|state| state == clash_verge_service_ipc::ServiceAvailability::Ready)
+        .map_err(|error| {
+            let detail = service_diagnostics::sanitize(&format!("{error:#}"));
+            logging!(warn, Type::Service, "[ServiceDiag] availability_failed cause={}", detail);
+            anyhow::anyhow!(detail)
+        })
 }
 
 pub async fn wait_and_check_service_available(status: &mut ServiceManager) -> Result<()> {

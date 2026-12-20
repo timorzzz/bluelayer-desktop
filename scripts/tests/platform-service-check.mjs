@@ -106,8 +106,9 @@ try {
 		"#[cfg(unix)] use std::path::Path;",
 		"use std::time::Duration;",
 		"use serde_yaml_ng::Mapping;",
-		'#[cfg(not(target_os = "linux"))] use clash_verge_logging::{logging, Type};',
+		"use clash_verge_logging::{logging, Type};",
 		extractFunction(service, "is_service_available"),
+		"pub async fn check_availability_type() -> Result<bool> { is_service_available().await }",
 		extractFunction(config, "remove_config_key"),
 		extractFunction(config, "sanitize_platform_inbounds"),
 		"pub fn check_inbound_types(config: &mut Mapping) { sanitize_platform_inbounds(config); }",
@@ -147,8 +148,8 @@ try {
 			"The historical regression is Unix-only",
 		);
 		const broken = rust.replace(
-			"Path::new(clash_verge_service_ipc::IPC_PATH).metadata()?",
-			"Path::metadata(clash_verge_service_ipc::IPC_PATH)?",
+			"Path::new(clash_verge_service_ipc::IPC_PATH).symlink_metadata()",
+			"Path::symlink_metadata(clash_verge_service_ipc::IPC_PATH)",
 		);
 		assert.notEqual(
 			broken,
