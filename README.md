@@ -1,24 +1,24 @@
 # Bluelayer 桌面客户端
 
-Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前源码为 `v1.0.7-beta.8`，已发布的测试安装包仍为 `v1.0.7-beta.7`。`v1.0.7-beta.4` 已由维护者确认在三个平台运行稳定。
+Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前源码与测试安装包均为 `v1.0.7-beta.8`。`v1.0.7-beta.4` 已由维护者确认在三个平台运行稳定。
 
-## 1.0.7-beta.7 测试安装包
+## 1.0.7-beta.8 测试安装包
 
-本版修复轻量模式唤醒时重复登录和获取订阅的问题，关闭桌面端开发者工具。恢复时会话和内存线路仍有效就直接显示首页，手动同步与 24 小时刷新规则保持不变。托管订阅和运行配置继续仅在内存中处理。完全退出后，下一次启动需联网重新获取线路。升级前请先退出旧版本。请从[测试版 Releases 页面](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.7)下载。
+本版修复 Mihomo 正式版与 Alpha 版无法切换、选中状态错误和重复提示，减少虚拟网卡服务未安装或正常停止时的重复告警。切换前会校验目标内核，启动或保存失败时尝试恢复原内核和手选线路。实际更换进程时，已有连接可能短暂中断。升级前请从托盘完全退出旧客户端。请从[测试版 Releases 页面](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.8)下载。
 
 | 平台 | 选择的安装包 |
 | --- | --- |
-| Windows x64 普通版 | [Bluelayer_1.0.7-beta.7_x64-setup.exe](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.7/Bluelayer_1.0.7-beta.7_x64-setup.exe) |
-| Windows x64 内置 WebView2 版 | [Bluelayer_1.0.7-beta.7_x64_fixed_webview2-setup.exe](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.7/Bluelayer_1.0.7-beta.7_x64_fixed_webview2-setup.exe) |
-| macOS Apple 芯片 | [Bluelayer_1.0.7-beta.7_arm64.dmg](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.7/Bluelayer_1.0.7-beta.7_arm64.dmg) |
-| macOS Intel | [Bluelayer_1.0.7-beta.7_x86_64.dmg](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.7/Bluelayer_1.0.7-beta.7_x86_64.dmg) |
-| Ubuntu amd64 | [Bluelayer_1.0.7-beta.7-1ubuntu22.04.1_amd64.deb](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.7/Bluelayer_1.0.7-beta.7-1ubuntu22.04.1_amd64.deb) |
+| Windows x64 普通版 | [Bluelayer_1.0.7-beta.8_x64-setup.exe](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.8/Bluelayer_1.0.7-beta.8_x64-setup.exe) |
+| Windows x64 内置 WebView2 版 | [Bluelayer_1.0.7-beta.8_x64_fixed_webview2-setup.exe](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.8/Bluelayer_1.0.7-beta.8_x64_fixed_webview2-setup.exe) |
+| macOS Apple 芯片 | [Bluelayer_1.0.7-beta.8_arm64.dmg](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.8/Bluelayer_1.0.7-beta.8_arm64.dmg) |
+| macOS Intel | [Bluelayer_1.0.7-beta.8_x86_64.dmg](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.8/Bluelayer_1.0.7-beta.8_x86_64.dmg) |
+| Ubuntu amd64 | [Bluelayer_1.0.7-beta.8-1ubuntu22.04.1_amd64.deb](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.8/Bluelayer_1.0.7-beta.8-1ubuntu22.04.1_amd64.deb) |
 
 Windows 两个安装包任选其一。普通版使用系统 WebView2，如本机缺少运行时，可能需要联网安装。内置版自带 WebView2 133.0.3065.92 x64。
 
-Ubuntu 包以 22.04 的 glibc 2.35 为构建基线。在安装包所在目录运行 `sudo apt install ./Bluelayer_1.0.7-beta.7-1ubuntu22.04.1_amd64.deb`。两个 DMG 均为本地测试签名，未经 Apple 公证。
+Ubuntu 包以 22.04 的 glibc 2.35 为构建基线。在安装包所在目录运行 `sudo apt install ./Bluelayer_1.0.7-beta.8-1ubuntu22.04.1_amd64.deb`。两个 DMG 均为本地测试签名，未经 Apple 公证。
 
-五个文件的 SHA-256 见[校验清单](docs/SHA256SUMS-1.0.7-beta.7.txt)。[上一版 beta.6 安装包](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.6)继续保留。
+五个文件的 SHA-256 见[校验清单](docs/SHA256SUMS-1.0.7-beta.8.txt)。[上一版 beta.7 安装包](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.7)继续保留。
 
 ## 开发与打包
 

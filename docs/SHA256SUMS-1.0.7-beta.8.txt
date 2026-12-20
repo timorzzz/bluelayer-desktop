@@ -1,0 +1,5 @@
+7acf9df18ac07ecd68fdbefe8594c21432c0e7dee4e2379fe11900af18bb83ed  Bluelayer_1.0.7-beta.8-1ubuntu22.04.1_amd64.deb
+dbaca7160f65281da1fca9c0fbd840b3410d314ce26531fbc2b4220a59878309  Bluelayer_1.0.7-beta.8_x64-setup.exe
+9f9822a661d1c42304b0578589c54f3dcfd7291007562b0b4724928984954a82  Bluelayer_1.0.7-beta.8_x64_fixed_webview2-setup.exe
+a6eb1c3b888e74e7dbd582d725234782a4ce3f717082012388b2d814bcc2ed1e  Bluelayer_1.0.7-beta.8_arm64.dmg
+1da28391e91482680888f49928514a9dbcf71d9f559238b620cb67496dadebdf  Bluelayer_1.0.7-beta.8_x86_64.dmg
