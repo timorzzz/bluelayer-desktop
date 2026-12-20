@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::string::String as StdString;
 use std::time::{Duration, Instant};
 use sysproxy::Sysproxy;
-use tauri::{AppHandle, Manager as _};
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -267,17 +266,6 @@ pub async fn open_core_log() -> CmdResult<()> {
     #[cfg(target_os = "windows")]
     let log_path = crate::utils::help::snapshot_path(&log_path).stringify_err()?;
     open::that(log_path).stringify_err()
-}
-
-#[tauri::command]
-pub fn open_devtools(app_handle: AppHandle) {
-    if let Some(window) = app_handle.get_webview_window("main") {
-        if !window.is_devtools_open() {
-            window.open_devtools();
-        } else {
-            window.close_devtools();
-        }
-    }
 }
 
 #[tauri::command]

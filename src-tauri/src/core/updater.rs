@@ -325,6 +325,7 @@ impl SilentUpdater {
         use tauri::{WebviewUrl, WebviewWindowBuilder};
 
         let window = match WebviewWindowBuilder::new(app_handle, "update-splash", WebviewUrl::App("index.html".into()))
+            .devtools(false)
             .title("Bluelayer 加速器 - Updating")
             .inner_size(300.0, 180.0)
             .resizable(false)

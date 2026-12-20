@@ -103,6 +103,7 @@ pub async fn open_bluelayer_panel_window(
     // This command is asynchronous. Tauri dispatches creation to the event
     // loop. Load the external page directly, without booting a second app.
     let builder = WebviewWindowBuilder::new(&app_handle, label, WebviewUrl::External(target.clone()))
+        .devtools(false)
         .title(title.unwrap_or_else(|| "Bluelayer".into()))
         .inner_size(1180.0, 820.0)
         .min_inner_size(960.0, 680.0)

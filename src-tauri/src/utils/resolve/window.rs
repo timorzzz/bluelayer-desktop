@@ -101,6 +101,7 @@ pub async fn build_new_window() -> Result<WebviewWindow, String> {
     }
 
     let mut builder = tauri::WebviewWindowBuilder::new(app_handle, "main", tauri::WebviewUrl::App(start_page.into()))
+        .devtools(false)
         .title("Bluelayer 加速器")
         .center()
         .decorations(DEFAULT_DECORATIONS)

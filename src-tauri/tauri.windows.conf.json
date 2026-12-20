@@ -30,6 +30,7 @@
     "windows": [
       {
         "label": "main",
+        "devtools": false,
         "title": "Bluelayer 加速器",
         "width": 800,
         "height": 580,

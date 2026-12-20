@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -16,6 +16,17 @@ assert(
 	]).has(target),
 	"A supported package target is required",
 );
+
+// Check the resolved app graph, including features enabled by transitive dependencies.
+const graph = execFileSync("cargo", [
+	"tree", "--locked", "-p", "bluelayer", "--target", target,
+	"--edges", "normal", "--prefix", "none", "--format", "{p}|{f}",
+], { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+assert.match(graph, /^tauri v/m);
+assert.match(graph, /^wry v/m);
+assert.doesNotMatch(graph, /^tauri-plugin-devtools v/m);
+assert.doesNotMatch(graph, /^(?:tauri(?:-runtime(?:-wry)?)?|wry) v[^|\r\n]+\|(?:[^\r\n]*,)?devtools\b/m);
+console.log(`Desktop DevTools disabled for ${target}`);
 
 // Compile actual application functions with real dependencies, without the UI SDK.
 function extractFunction(source, name) {
