@@ -1,6 +1,6 @@
 [package]
 name = "bluelayer"
-version = "1.0.7-beta.6"
+version = "1.0.7-beta.7"
 description = "Bluelayer desktop client"
 authors = ["zzzgydi", "Tunglies", "wonfen", "MystiPanda"]
 license = "GPL-3.0-only"

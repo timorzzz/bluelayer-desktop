@@ -194,6 +194,9 @@
       </div>
     </div>
     <script>
+      if (window.__BLUELAYER_LIGHTWEIGHT_WAKE__) {
+        document.getElementById('initial-loading-overlay').remove();
+      }
       if (window.__TAURI_INTERNALS__) {
         window.__TAURI_INTERNALS__
           .invoke('plugin:window|show', { label: 'main' })

@@ -61,6 +61,7 @@ function boot(stored, storage, native = { active: false }) {
 		windowArgs: [],
 		windowCount: 0,
 		queries: [],
+		requests: [],
 	};
 	const cmds = {
 		async encryptLocalData(s) {
@@ -71,6 +72,7 @@ function boot(stored, storage, native = { active: false }) {
 		},
 		async bluelayerHttpText({ url }) {
 			const path = new URL(url).pathname;
+			options.requests.push(path);
 			if (path === "/v1/config") return ok(options.nav);
 			if (path === "/v1/login")
 				return {
@@ -91,12 +93,19 @@ function boot(stored, storage, native = { active: false }) {
 			await options.onProbe?.();
 			return native.active;
 		},
+		async takeLightweightResume() {
+			const pending = native.resumePending;
+			native.resumePending = false;
+			return pending && native.active ? native.sessionKey : null;
+		},
 		async clearManagedSubscription() {
+			native.sessionKey = null;
+			native.resumePending = false;
 			native.request = null;
 			native.active = false;
 			clears++;
 		},
-		async loadManagedSubscription(url) {
+		async loadManagedSubscription(url, sessionKey) {
 			const request = native.request = Symbol();
 			options.loaded.push(url);
 			fetches++;
@@ -105,6 +114,8 @@ function boot(stored, storage, native = { active: false }) {
 			if (options.onActivate) await options.onActivate();
 			if (native.request !== request) throw new Error("cancelled");
 			native.active = true;
+			if (native.sessionKey !== sessionKey) native.resumePending = false;
+			native.sessionKey = sessionKey;
 			activated++;
 			return "ready";
 		},
@@ -685,4 +696,160 @@ test("a blocked download cannot delay logout or replace the next login", { timeo
 	assert.equal(x.stats().activated, 2);
 	assert.equal(x.svc.getBluelayerState().session.username, "other");
 	assert.equal(x.native.active, true);
+});
+
+function recreateLightweightWindow(previous) {
+	previous.native.resumePending = true;
+	return boot(null, previous.map, previous.native);
+}
+
+async function paidWindow() {
+	const first = boot();
+	await first.svc.loginBluelayer("fixture", "fake");
+	return first;
+}
+
+test("lightweight recreation restores the homepage before any core or panel request, once per window", async () => {
+	let x = await paidWindow();
+	const initial = new Map(x.map);
+	const stamp = x.svc.getBluelayerState().session.createdAt;
+	assert.match(x.native.sessionKey, /^[a-f0-9]{64}$/);
+	assert.ok(!JSON.stringify([...x.map]).includes(x.native.sessionKey));
+	for (let i = 0; i < 10; i++) {
+		x = recreateLightweightWindow(x);
+		let reads = 0;
+		x.options.onProxies = () => { reads++; return { proxies: { node: { type: "Socks5" } } }; };
+		assert.ok(await x.svc.resumeLightweightSession());
+		const state = x.svc.getBluelayerState();
+		assert.ok(state.resumedFromLightweight && state.authenticated && state.ready && !state.checking);
+		assert.equal(state.session.createdAt, stamp);
+		assert.equal(x.selection.currentSelectionScope().hash, JSON.parse(initial.get(syncKey)).subscriptionHash);
+		assert.equal(reads, 0);
+		assert.equal(x.native.resumePending, false);
+		const stop = x.svc.startSubscriptionMaintenance();
+		for (const event of ["focus", "visibilitychange", "online"]) x.events.get(event)();
+		const pending = [...x.timers.values()].filter(t => t.ms === 200);
+		assert.equal(pending.length, 1);
+		await pending[0].callback();
+		stop();
+		assert.ok(reads > 0);
+		assert.deepEqual(x.options.requests, []);
+		assert.equal(x.stats().fetches, 0);
+		assert.equal(x.stats().clears, 0);
+		assert.deepEqual(x.map, initial);
+	}
+	const ordinary = boot(null, x.map, x.native);
+	assert.equal(await ordinary.svc.resumeLightweightSession(), false);
+	await ordinary.svc.bootstrapBluelayer();
+	assert.deepEqual(ordinary.options.requests, ["/v1/userinfo"]);
+});
+
+test("slow local snapshots after lightweight wake never trigger a subscription reload", async () => {
+	const x = recreateLightweightWindow(await paidWindow());
+	assert.ok(await x.svc.resumeLightweightSession());
+	const cache = x.map.get(syncKey);
+	let reads = 0;
+	x.options.onProxies = () => {
+		if (++reads <= 5) throw new Error("IPC temporarily unavailable");
+		return { proxies: { node: { type: "Socks5" } } };
+	};
+	const stop = x.svc.startSubscriptionMaintenance();
+	await [...x.timers.values()].find(t => t.ms === 200).callback();
+	stop();
+	assert.equal(reads, 6);
+	assert.ok(x.options.queries.includes("getProxies"));
+	assert.equal(x.map.get(syncKey), cache);
+	assert.deepEqual(x.options.requests, []);
+	assert.equal(x.stats().fetches, 0);
+});
+
+test("lightweight wake preserves manual and overdue daily refresh", async () => {
+	const x = recreateLightweightWindow(await paidWindow());
+	const oldCache = JSON.parse(x.map.get(syncKey));
+	x.map.set(syncKey, JSON.stringify({ ...oldCache, fetchedAt: Date.now() - day - 1 }));
+	assert.ok(await x.svc.resumeLightweightSession());
+	assert.deepEqual(x.options.requests, []);
+	const stop = x.svc.startSubscriptionMaintenance();
+	const due = [...x.timers.values()].find(t => t.ms === 0);
+	assert.ok(due);
+	await due.callback();
+	assert.equal(x.stats().fetches, 1);
+	await x.svc.refreshBluelayerSubscription();
+	assert.equal(x.stats().fetches, 2);
+	assert.deepEqual(x.options.requests, ["/v1/userinfo", "/v1/userinfo"]);
+	stop();
+});
+
+test("lightweight wake rejects missing or mismatched session, account, subscription, and expiry", async () => {
+	const first = await paidWindow();
+	const session = JSON.parse(Buffer.from(first.map.get(key), "base64").toString());
+	for (const patch of [
+		{ username: "other" }, { cookie: "other" }, { cookie: "" },
+		{ createdAt: Date.now() - 8 * day }, { createdAt: Date.now() + day },
+		{ userInfo: { ...user, class: 0 } },
+		{ userInfo: { ...user, class_expire: "2001-01-01" } },
+		{ userInfo: { ...user, pc_sub: "/different" } },
+	]) {
+		const map = new Map(first.map);
+		map.set(key, Buffer.from(JSON.stringify({ ...session, ...patch })).toString("base64"));
+		const x = boot(null, map, { ...first.native, resumePending: true });
+		assert.equal(await x.svc.resumeLightweightSession(), false);
+		assert.equal(x.svc.getBluelayerState().authenticated, false);
+		assert.equal(x.selection.currentSelectionScope(), null);
+	}
+	for (const missing of [key, syncKey]) {
+		const map = new Map(first.map);
+		map.delete(missing);
+		const x = boot(null, map, { ...first.native, resumePending: true });
+		assert.equal(await x.svc.resumeLightweightSession(), false);
+	}
+	const cold = boot(null, first.map);
+	assert.equal(await cold.svc.resumeLightweightSession(), false);
+	await cold.svc.bootstrapBluelayer();
+	assert.equal(cold.stats().fetches, 1);
+});
+
+test("legacy plaintext sessions require validation and migration before lightweight recovery", async () => {
+	const first = await paidWindow();
+	const session = JSON.parse(Buffer.from(first.map.get(key), "base64").toString());
+	const legacy = new Map(first.map);
+	legacy.set(key, JSON.stringify(session));
+	const migrated = boot(null, legacy, { ...first.native, resumePending: true });
+	assert.equal(await migrated.svc.resumeLightweightSession(), false);
+	await migrated.svc.bootstrapBluelayer();
+	assert.deepEqual(migrated.options.requests, ["/v1/userinfo"]);
+	assert.ok(!legacy.get(key).startsWith("{"));
+});
+
+test("losing the native profile while awake fetches once, logout invalidates further wakes", async () => {
+	const x = recreateLightweightWindow(await paidWindow());
+	assert.ok(await x.svc.resumeLightweightSession());
+	const stop = x.svc.startSubscriptionMaintenance();
+	x.native.active = false;
+	await [...x.timers.values()].find(t => t.ms === 200).callback();
+	stop();
+	assert.equal(x.stats().fetches, 1);
+	const saved = new Map(x.map);
+	await x.svc.logoutBluelayer();
+	assert.equal(x.native.sessionKey, null);
+	assert.equal(await boot(null, saved, x.native).svc.resumeLightweightSession(), false);
+});
+
+test("logout during a local wake read cannot reactivate the previous session", async () => {
+	const x = recreateLightweightWindow(await paidWindow());
+	assert.ok(await x.svc.resumeLightweightSession());
+	const started = gate(), result = gate();
+	x.options.onProxies = () => { started.resolve(); return result.promise; };
+	const stop = x.svc.startSubscriptionMaintenance();
+	const pending = [...x.timers.values()].find(t => t.ms === 200).callback();
+	await started.promise;
+	await x.svc.logoutBluelayer();
+	const afterLogout = [...x.options.queries];
+	result.resolve({ proxies: { node: { type: "Socks5" } } });
+	await pending;
+	stop();
+	assert.equal(x.stats().fetches, 0);
+	assert.equal(x.svc.getBluelayerState().authenticated, false);
+	assert.equal(x.map.has(syncKey), false);
+	assert.deepEqual(x.options.queries, afterLogout);
 });

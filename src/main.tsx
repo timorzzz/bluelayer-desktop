@@ -14,6 +14,7 @@ import { hideInitialOverlay } from './pages/_layout/utils'
 import { router } from './pages/_routers'
 import { AppDataProvider } from './providers/app-data-provider'
 import { WindowProvider } from './providers/window'
+import { resumeLightweightSession } from './services/bluelayer'
 import { FALLBACK_LANGUAGE, initializeLanguage } from './services/i18n'
 import {
   preloadAppData,
@@ -73,27 +74,37 @@ const initializeApp = (initialThemeMode: 'light' | 'dark') => {
   }, 120)
 }
 
-const bootstrap = async () => {
-  const { initialThemeMode } = await preloadAppData()
-  initializeApp(initialThemeMode)
-}
-
-bootstrap().catch((error) => {
-  console.error(
-    '[main.tsx] App bootstrap failed, falling back to default language:',
-    error,
-  )
-  initializeLanguage(FALLBACK_LANGUAGE)
-    .catch((fallbackError) => {
+const preloadTheme = async () => {
+  try {
+    return (await preloadAppData()).initialThemeMode
+  } catch (error) {
+    console.error(
+      '[main.tsx] App bootstrap failed, falling back to default language:',
+      error,
+    )
+    try {
+      await initializeLanguage(FALLBACK_LANGUAGE)
+    } catch (fallbackError) {
       console.error(
         '[main.tsx] Fallback language initialization failed:',
         fallbackError,
       )
-    })
-    .finally(() => {
-      initializeApp(resolveThemeMode(getPreloadConfig()))
-    })
-})
+    }
+    return resolveThemeMode(getPreloadConfig())
+  }
+}
+
+const bootstrap = async () => {
+  // Language fallback must also wait for the handoff before mounting the gate.
+  const [initialThemeMode, resumed] = await Promise.all([
+    preloadTheme(),
+    resumeLightweightSession(),
+  ])
+  if (resumed) hideInitialOverlay()
+  initializeApp(initialThemeMode)
+}
+
+void bootstrap()
 
 // Error handling
 window.addEventListener('error', (event) => {

@@ -1,7 +1,7 @@
-name: Verify desktop beta.6
+name: Verify desktop memory and lightweight sessions
 on:
   push:
-    branches: ['development/desktop-1.0.7-beta.6']
+    branches: ['development/desktop-1.0.7-beta.6', 'development/desktop-1.0.7-beta.7']
 permissions:
   contents: read
 concurrency:
@@ -105,7 +105,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="node $(cygpath -am scripts/windows-test-manifest.mjs)"
           fi
-          cargo test --locked --target "$BLUELAYER_BUILD_TARGET" -p bluelayer --no-default-features --lib -- memory core::manager::input::tests cmd::panel::tests
+          cargo test --locked --target "$BLUELAYER_BUILD_TARGET" -p bluelayer --no-default-features --lib -- memory core::manager::input::tests cmd::panel::tests module::lightweight_session::tests
       - name: Save compilation cache for subsequent source checks
         if: ${{ !cancelled() && steps.native.outcome != 'skipped' && steps.rust_cache.outputs.cache-hit != 'true' && steps.rust_cache.outputs.cache-primary-key != '' }}
         uses: actions/cache/save@v4

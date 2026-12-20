@@ -166,6 +166,7 @@ mod app_init {
             cmd::load_managed_subscription,
             cmd::clear_managed_subscription,
             cmd::has_managed_subscription,
+            cmd::take_lightweight_resume,
             cmd::write_bluelayer_diagnostic,
             cmd::read_bluelayer_core_snapshot,
             cmd::encrypt_local_data,

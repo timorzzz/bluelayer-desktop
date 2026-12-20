@@ -6,7 +6,7 @@ use crate::{
 
 use clash_verge_logging::{Type, logging, logging_error};
 
-use crate::utils::window_manager::WindowManager;
+use crate::utils::window_manager::{WindowManager, WindowOperationResult};
 use anyhow::{Context as _, Result};
 use delay_timer::prelude::TaskBuilder;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -113,7 +113,9 @@ pub async fn entry_lightweight_mode() -> bool {
         return false;
     }
     record_state_and_log(LightweightState::In);
-    WindowManager::destroy_main_window();
+    if WindowManager::destroy_main_window() == WindowOperationResult::Destroyed {
+        super::lightweight_session::session().arm();
+    }
     let _ = cancel_light_weight_timer();
     refresh_lightweight_tray_state().await;
     true

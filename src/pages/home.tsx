@@ -195,7 +195,7 @@ const HomePage = () => {
   const { verge } = useVerge()
   const { enabled: tunEnabled, setTunMode } = useTunMode()
   const { isTunModeAvailable } = useSystemState()
-  const { session } = useBluelayerState()
+  const { session, resumedFromLightweight } = useBluelayerState()
   const { clashConfig, refreshClashConfig, refreshProxy } = useAppData()
   const {
     changeGroup,
@@ -412,7 +412,7 @@ const HomePage = () => {
     }
   })
 
-  if (isPreparingRoutes) {
+  if (isPreparingRoutes && !resumedFromLightweight) {
     return (
       <BasePage title="加速" header={<Box />} full contentStyle={{ height: '100%' }}>
         <Box
@@ -782,7 +782,7 @@ const HomePage = () => {
               </Box>
             </Box>
 
-            <Button variant="contained" onClick={() => void onToggleProtection()} disabled={isTogglingProtection} startIcon={<PowerSettingsNewRounded />} sx={{ justifySelf: 'center', mt: -0.6, minWidth: 234, height: 36, borderRadius: 999, background: '#2688ea', boxShadow: 'none', fontWeight: 700, color: '#ffffff', '&:hover': { background: '#2688ea' } }}>
+            <Button variant="contained" onClick={() => void onToggleProtection()} disabled={isPreparingRoutes || isTogglingProtection} startIcon={<PowerSettingsNewRounded />} sx={{ justifySelf: 'center', mt: -0.6, minWidth: 234, height: 36, borderRadius: 999, background: '#2688ea', boxShadow: 'none', fontWeight: 700, color: '#ffffff', '&:hover': { background: '#2688ea' } }}>
               {isTogglingProtection
                 ? '处理中...'
                 : systemProxyIndicator

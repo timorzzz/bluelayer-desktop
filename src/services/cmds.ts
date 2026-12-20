@@ -42,8 +42,12 @@ export async function getMihomoConfig() {
 }
 
 // Managed YAML and provider bodies stay in the native process.
-export function loadManagedSubscription(url: string) {
-	return invoke<"ready" | "notice">("load_managed_subscription", { url });
+export function loadManagedSubscription(url: string, sessionKey: string) {
+	return invoke<"ready" | "notice">("load_managed_subscription", { url, sessionKey });
+}
+
+export function takeLightweightResume() {
+	return invoke<string | null>("take_lightweight_resume");
 }
 
 export function hasManagedSubscription() {

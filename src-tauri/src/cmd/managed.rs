@@ -8,6 +8,7 @@ use crate::{
         runtime::IRuntime,
     },
     core::{CoreManager, handle::Handle, tray::Tray},
+    module::lightweight_session,
 };
 use anyhow::{Result, ensure};
 use parking_lot::Mutex;
@@ -92,7 +93,7 @@ fn schedule(mut plan: memory_providers::RefreshPlan) {
 }
 
 #[tauri::command]
-pub async fn load_managed_subscription(url: String) -> CmdResult<&'static str> {
+pub async fn load_managed_subscription(url: String, session_key: Option<String>) -> CmdResult<&'static str> {
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let text = fetch_managed_yaml(url).await?;
     let source = memory::parse(&text).map_err(|_| "订阅内容不完整")?;
@@ -118,6 +119,7 @@ pub async fn load_managed_subscription(url: String) -> CmdResult<&'static str> {
             return Err("订阅请求已取消".into());
         }
         apply(config).await.map_err(|_| "订阅配置未能激活")?;
+        lightweight_session::session().bind(session_key);
         cancel_refresh();
         if let Some(plan) = schedule_info {
             schedule(plan);
@@ -133,10 +135,21 @@ pub async fn has_managed_subscription() -> bool {
 }
 
 #[tauri::command]
+pub async fn take_lightweight_resume() -> Option<String> {
+    if !lightweight_session::session().pending() {
+        return None;
+    }
+    let profiles = Config::profiles().await;
+    let binding = lightweight_session::session().take()?;
+    profiles.data_arc().memory_active().then_some(binding)
+}
+
+#[tauri::command]
 pub async fn clear_managed_subscription() -> CmdResult {
     GENERATION.fetch_add(1, Ordering::AcqRel);
     let result = {
         let _guard = APPLY_LOCK.lock().await;
+        lightweight_session::session().bind(None);
         cancel_refresh();
         let profiles = Config::profiles().await;
         if profiles.latest_arc().memory.is_none() && profiles.data_arc().memory.is_none() {

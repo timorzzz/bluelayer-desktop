@@ -63,7 +63,12 @@ pub async fn build_new_window() -> Result<WebviewWindow, String> {
 
     let config = Config::verge().await;
     let latest = config.latest_arc();
-    let start_page = latest.start_page.as_deref().unwrap_or("/");
+    let waking = crate::module::lightweight_session::session().pending();
+    let start_page = if waking {
+        "/"
+    } else {
+        latest.start_page.as_deref().unwrap_or("/")
+    };
     let initial_theme_mode = match latest.theme_mode.as_deref() {
         Some("dark") => "dark",
         Some("light") => "light",
@@ -88,7 +93,12 @@ pub async fn build_new_window() -> Result<WebviewWindow, String> {
         LIGHT_BACKGROUND_COLOR
     };
 
-    let initial_script = build_window_initial_script(initial_theme_mode, DARK_BACKGROUND_HEX, LIGHT_BACKGROUND_HEX);
+    let mut initial_script = build_window_initial_script(initial_theme_mode, DARK_BACKGROUND_HEX, LIGHT_BACKGROUND_HEX);
+    if waking {
+        // Presentation hint only. The session must still pass the one-shot
+        // native binding check before React can show an authenticated page.
+        initial_script.push_str("\nwindow.__BLUELAYER_LIGHTWEIGHT_WAKE__ = true;");
+    }
 
     let mut builder = tauri::WebviewWindowBuilder::new(app_handle, "main", tauri::WebviewUrl::App(start_page.into()))
         .title("Bluelayer 加速器")

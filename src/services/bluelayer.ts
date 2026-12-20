@@ -11,6 +11,7 @@ import {
 	loadManagedSubscription,
 	openBluelayerPanelWindow,
 	patchVergeConfig,
+	takeLightweightResume,
 	writeBluelayerDiagnostic,
 } from "@/services/cmds";
 import {
@@ -151,6 +152,7 @@ type BluelayerState = {
 	checking: boolean;
 	authenticated: boolean;
 	session: StoredSession | null;
+	resumedFromLightweight: boolean;
 	restoreWarning?: string;
 	loginUi?: LoginUiConfig | null;
 	nav?: NavItemConfig[] | null;
@@ -163,6 +165,7 @@ const defaultState: BluelayerState = {
 	checking: false,
 	authenticated: false,
 	session: null,
+	resumedFromLightweight: false,
 	loginUi: null,
 	nav: null,
 	connection: { status: "idle" },
@@ -251,9 +254,9 @@ function resetState() {
 	emit();
 }
 
-async function readStoredSession(): Promise<StoredSession | null> {
+async function readStoredSession(allowLegacy = true): Promise<StoredSession | null> {
 	const raw = localStorage.getItem(BLUELAYER_SESSION_KEY);
-	if (!raw) return null;
+	if (!raw || (!allowLegacy && raw.startsWith("{"))) return null;
 	const json = raw.startsWith("{") ? raw : await decryptLocalData(raw);
 	return JSON.parse(json) as StoredSession;
 }
@@ -792,6 +795,44 @@ async function matchingSubscriptionCache(baseUrl: string, subscriptionUrl: strin
 	return cache.subscriptionHash === await sha256(url) ? cache : null;
 }
 
+// Only the digest crosses IPC. Never persist it or put a cookie in the window URL.
+function sessionBinding(session: StoredSession, subscriptionHash: string) {
+	return sha256(JSON.stringify([session.username, session.createdAt, session.cookie, subscriptionHash]));
+}
+
+// Run before mounting React. A cold process cannot produce the one-shot binding,
+// even if the previous WebView left a valid encrypted session on this device.
+export async function resumeLightweightSession(): Promise<boolean> {
+	const generation = sessionGeneration;
+	try {
+		const binding = await takeLightweightResume();
+		if (!binding || generation !== sessionGeneration) return false;
+		// Older plaintext sessions must pass through normal validation and migration.
+		const session = await readStoredSession(false);
+		if (!session?.cookie || !session.panelOrigin || !session.userInfo?.pc_sub ||
+			!Number.isFinite(session.createdAt) || session.createdAt > Date.now() ||
+			Date.now() - session.createdAt >= BLUELAYER_SESSION_MAX_AGE ||
+			!hasPackage(session.userInfo)) return false;
+		const cache = await matchingSubscriptionCache(session.panelOrigin, session.userInfo.pc_sub);
+		if (!cache || binding !== await sessionBinding(session, cache.subscriptionHash)) return false;
+		if (generation !== sessionGeneration || state.ready || bootstrapPromise) return false;
+
+		const ui = getCachedRecord<Record<string, FullConfigResponse>>(
+			BLUELAYER_FULL_CONFIG_CACHE_KEY, BLUELAYER_FULL_CONFIG_CACHE_TTL,
+		)?.[cache.baseUrl];
+		setSelectionScope(cache.subscriptionHash);
+		setState({
+			session, ready: true, authenticated: true, checking: false, resumedFromLightweight: true,
+			loginUi: ui?.login ?? null, nav: ui?.nav ?? null,
+		});
+		// Maintenance uses the original fetchedAt, including a refresh due while asleep.
+		return true;
+	} catch {
+		// Missing native support or unreadable storage uses the normal startup path.
+		return false;
+	}
+}
+
 async function refreshRouteQueries() {
 	// An empty snapshot started before authentication must not win the first fetch.
 	await Promise.all(["getProxies", "getClashConfig", "getProfiles", "getRules"].map(async key => {
@@ -828,12 +869,13 @@ async function clearManagedRoutes() {
 	}
 }
 
-async function loadRoutes(generation: number, baseUrl: string, subscriptionUrl: string) {
+async function loadRoutes(generation: number, baseUrl: string, subscriptionUrl: string, session: StoredSession) {
 	const url = resolveManagedSubscriptionUrl(baseUrl, subscriptionUrl);
 	const subscriptionHash = await sha256(url);
+	const binding = await sessionBinding(session, subscriptionHash);
 	checkSession(generation);
 	const status = await waitForActivation(() => diagnoseStage("subscription_download", () =>
-		loadManagedSubscription(url + (url.includes("?") ? "&" : "?") + "t=" + Date.now()),
+		loadManagedSubscription(url + (url.includes("?") ? "&" : "?") + "t=" + Date.now(), binding),
 	));
 	checkSession(generation);
 	if (status === "notice") return status;
@@ -883,11 +925,11 @@ async function loadRoutes(generation: number, baseUrl: string, subscriptionUrl: 
 	return status;
 }
 
-async function loadRoutesWithRetry(generation: number, baseUrl: string, subscriptionUrl: string) {
+async function loadRoutesWithRetry(generation: number, baseUrl: string, subscriptionUrl: string, session: StoredSession) {
 	for (let attempt = 1; ; attempt++) {
 		checkSession(generation);
 		try {
-			return await loadRoutes(generation, baseUrl, subscriptionUrl);
+			return await loadRoutes(generation, baseUrl, subscriptionUrl, session);
 		} catch (error) {
 			checkSession(generation);
 			const reason = classifyBluelayerError(error);
@@ -904,7 +946,8 @@ async function loadRoutesWithRetry(generation: number, baseUrl: string, subscrip
 	}
 }
 
-async function syncPackage(generation: number, baseUrl: string, user: UserInfo, force: boolean) {
+async function syncPackage(generation: number, baseUrl: string, session: StoredSession, force: boolean) {
+	const user = session.userInfo;
 	await withProfiles(generation, async () => {
 		if (hasPackage(user) && user.pc_sub) {
 			if (!force) {
@@ -920,7 +963,7 @@ async function syncPackage(generation: number, baseUrl: string, user: UserInfo, 
 					}
 				}
 			}
-			if (await loadRoutesWithRetry(generation, baseUrl, user.pc_sub) === "ready") return;
+			if (await loadRoutesWithRetry(generation, baseUrl, user.pc_sub, session) === "ready") return;
 			user.noticeOnly = true;
 		}
 		await disableProxyForAuthReset();
@@ -1009,7 +1052,7 @@ export async function bootstrapBluelayer() {
 			checkSession(generation);
 			stored = { ...stored, panelOrigin: baseUrl, userInfo };
 			await saveStoredSession(stored, generation);
-			await syncPackage(generation, baseUrl, userInfo, false);
+			await syncPackage(generation, baseUrl, stored, false);
 			if (userInfo.noticeOnly) await saveStoredSession(stored, generation);
 			const ui = await buildRuntimeState(stored);
 			checkSession(generation);
@@ -1055,7 +1098,7 @@ export async function loginBluelayer(username: string, password: string) {
 	const generation = ++sessionGeneration;
 	bootstrapPromise = null;
 	subscriptionRefreshPromise = null;
-	setState({ checking: true, panel: null });
+	setState({ checking: true, panel: null, resumedFromLightweight: false });
 	try {
 		if (previous) await previous;
 		checkSession(generation);
@@ -1107,8 +1150,6 @@ export async function loginBluelayer(username: string, password: string) {
 		}).catch(() => null);
 
 		const userInfo = result.payload.data as UserInfo;
-		await syncPackage(generation, baseUrl, userInfo, true);
-
 		const session: StoredSession = {
 			username,
 			cookie: result.cookie,
@@ -1118,6 +1159,7 @@ export async function loginBluelayer(username: string, password: string) {
 			createdAt: Date.now(),
 			userInfo,
 		};
+		await syncPackage(generation, baseUrl, session, true);
 		await saveStoredSession(session, generation);
 		checkSession(generation);
 		setState({
@@ -1156,7 +1198,7 @@ export async function refreshBluelayerSubscription() {
 			await saveStoredSession(nextSession, generation);
 			checkSession(generation);
 			setState({ session: nextSession });
-			await syncPackage(generation, baseUrl, userInfo, true);
+			await syncPackage(generation, baseUrl, nextSession, true);
 			if (userInfo.noticeOnly) await saveStoredSession(nextSession, generation);
 			checkSession(generation);
 			setState({ session: { ...nextSession }, restoreWarning: undefined });
@@ -1198,6 +1240,22 @@ export function startSubscriptionMaintenance() {
 	// A hidden window can survive a core restart without remounting the login gate.
 	let wakeTimer: number;
 	let recovering = false;
+	// A recreated renderer starts with an empty query cache. A slow local
+	// snapshot is not evidence that the native profile has been lost. Keep
+	// these reads outside the activation queue so logout/refresh can proceed.
+	const recheckLocalRoutes = async (current: StoredSession, generation: number) => {
+		const stale = () => stopped || generation !== sessionGeneration ||
+			current !== state.session || Boolean(subscriptionRefreshPromise);
+		const live = await waitForProxyReadiness(getMihomoProxies, {
+			timeoutMs: 6000, intervalMs: 300, shouldStop: stale,
+		});
+		if (stale()) return;
+		if (!live.ready) {
+			setState({ restoreWarning: "暂时无法读取内核线路，请稍后重试。" });
+			return;
+		}
+		await refreshRouteQueries();
+	};
 	const wake = () => {
 		schedule();
 		window.clearTimeout(wakeTimer);
@@ -1214,6 +1272,15 @@ export function startSubscriptionMaintenance() {
 				// Expired metadata is handled by the daily timer. A cold offline launch
 				// has no in-memory body and must retry on reconnect even within 24 h.
 				if (cache && Date.now() - cache.fetchedAt >= BLUELAYER_SUBSCRIPTION_CACHE_TTL) return;
+				if (cache && state.resumedFromLightweight) {
+					// Only an explicit negative native response can justify a re-download.
+					const active = await hasManagedSubscription().catch(() => null);
+					if (stopped || generation !== sessionGeneration || current !== state.session) return;
+					if (active !== false) {
+						await recheckLocalRoutes(current, generation).catch(() => {});
+						return;
+					}
+				}
 				if (!cache || !await withProfiles(generation, () => restoreMemoryRoutes(generation, cache))) {
 					throw new Error("内存线路尚未就绪");
 				}
@@ -1231,7 +1298,8 @@ export function startSubscriptionMaintenance() {
 			} finally { recovering = false; }
 		}, 200);
 	};
-	schedule();
+	if (state.resumedFromLightweight) wake();
+	else schedule();
 	window.addEventListener("online", wake);
 	window.addEventListener("focus", wake);
 	document.addEventListener("visibilitychange", wake);

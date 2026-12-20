@@ -221,13 +221,13 @@ export function summarizeProxyReadiness(proxies: ProxyRecord) {
 
 export async function waitForProxyReadiness(
 	readProxies: () => Promise<ProxyResponse>,
-	{ timeoutMs = 15_000, requestTimeoutMs = 2_000, intervalMs = 500 } = {},
+	{ timeoutMs = 15_000, requestTimeoutMs = 2_000, intervalMs = 500, shouldStop = (): boolean => false } = {},
 ): Promise<ReadinessResult> {
 	const started = performance.now();
 	let attempts = 0;
 	let counts = { groupCount: 0, nodeCount: 0 };
 	let reason: BluelayerFailureReason = "empty_proxies";
-	while (performance.now() - started < timeoutMs) {
+	while (!shouldStop() && performance.now() - started < timeoutMs) {
 		// Do not overwrite the useful failure with a new query that has no time left.
 		if (
 			attempts > 0 &&

@@ -350,7 +350,10 @@ impl WindowManager {
     /// 摧毁窗口
     pub fn destroy_main_window() -> WindowOperationResult {
         if let Some(window) = Self::get_main_window() {
-            let _ = window.destroy();
+            if let Err(error) = window.destroy() {
+                logging!(warn, Type::Window, "无法销毁主窗口: {}", error);
+                return WindowOperationResult::Failed;
+            }
             logging!(info, Type::Window, "窗口已摧毁");
             #[cfg(target_os = "macos")]
             {
