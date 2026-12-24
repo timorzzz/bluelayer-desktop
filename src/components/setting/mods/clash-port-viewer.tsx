@@ -17,6 +17,7 @@ import { useClashInfo } from '@/hooks/use-clash'
 import { useVerge } from '@/hooks/use-verge'
 import { isPortInUse } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
+import { getPortSettings } from '@/utils/account-ports'
 import getSystem from '@/utils/get-system'
 
 const OS = getSystem()
@@ -35,31 +36,30 @@ export const ClashPortViewer = forwardRef<ClashPortViewerRef>((_, ref) => {
   const { verge, patchVerge } = useVerge()
   const [open, setOpen] = useState(false)
 
-  // Mixed Port
-  const [mixedPort, setMixedPort] = useState(
-    verge?.verge_mixed_port ?? clashInfo?.mixed_port ?? 7897,
-  )
-
-  // 其他端口状态
-  const [socksPort, setSocksPort] = useState(verge?.verge_socks_port ?? 7898)
-  const [socksEnabled, setSocksEnabled] = useState(
-    verge?.verge_socks_enabled ?? false,
-  )
-  const [httpPort, setHttpPort] = useState(verge?.verge_port ?? 7899)
-  const [httpEnabled, setHttpEnabled] = useState(
-    verge?.verge_http_enabled ?? false,
-  )
-  const [redirPort, setRedirPort] = useState(verge?.verge_redir_port ?? 7895)
-  const [redirEnabled, setRedirEnabled] = useState(
-    verge?.verge_redir_enabled ?? false,
-  )
-  const [tproxyPort, setTproxyPort] = useState(verge?.verge_tproxy_port ?? 7896)
-  const [tproxyEnabled, setTproxyEnabled] = useState(
-    verge?.verge_tproxy_enabled ?? false,
-  )
+  const ports = getPortSettings(verge, clashInfo?.mixed_port)
+  const [mixedPort, setMixedPort] = useState(ports.mixedPort)
+  const [socksPort, setSocksPort] = useState(ports.socksPort)
+  const [socksEnabled, setSocksEnabled] = useState(ports.socksEnabled)
+  const [httpPort, setHttpPort] = useState(ports.httpPort)
+  const [httpEnabled, setHttpEnabled] = useState(ports.httpEnabled)
+  const [redirPort, setRedirPort] = useState(ports.redirPort)
+  const [redirEnabled, setRedirEnabled] = useState(ports.redirEnabled)
+  const [tproxyPort, setTproxyPort] = useState(ports.tproxyPort)
+  const [tproxyEnabled, setTproxyEnabled] = useState(ports.tproxyEnabled)
 
   // 保存打开对话框时的原始值，用于在检测到端口被占用时恢复
-  const originalPortsRef = useRef<Record<string, any> | null>(null)
+  const originalPortsRef = useRef<typeof ports | null>(null)
+  const restorePorts = (values: typeof ports) => {
+    setMixedPort(values.mixedPort)
+    setSocksPort(values.socksPort)
+    setSocksEnabled(values.socksEnabled)
+    setHttpPort(values.httpPort)
+    setHttpEnabled(values.httpEnabled)
+    setRedirPort(values.redirPort)
+    setRedirEnabled(values.redirEnabled)
+    setTproxyPort(values.tproxyPort)
+    setTproxyEnabled(values.tproxyEnabled)
+  }
 
   // 添加保存请求，防止GUI卡死
   const { loading, run: saveSettings } = useRequest(
@@ -85,27 +85,8 @@ export const ClashPortViewer = forwardRef<ClashPortViewerRef>((_, ref) => {
 
   useImperativeHandle(ref, () => ({
     open: () => {
-      originalPortsRef.current = {
-        mixedPort: verge?.verge_mixed_port ?? clashInfo?.mixed_port ?? 7897,
-        socksPort: verge?.verge_socks_port ?? 7898,
-        socksEnabled: verge?.verge_socks_enabled ?? false,
-        httpPort: verge?.verge_port ?? 7899,
-        httpEnabled: verge?.verge_http_enabled ?? false,
-        redirPort: verge?.verge_redir_port ?? 7895,
-        redirEnabled: verge?.verge_redir_enabled ?? false,
-        tproxyPort: verge?.verge_tproxy_port ?? 7896,
-        tproxyEnabled: verge?.verge_tproxy_enabled ?? false,
-      }
-
-      setMixedPort(originalPortsRef.current.mixedPort)
-      setSocksPort(originalPortsRef.current.socksPort)
-      setSocksEnabled(originalPortsRef.current.socksEnabled)
-      setHttpPort(originalPortsRef.current.httpPort)
-      setHttpEnabled(originalPortsRef.current.httpEnabled)
-      setRedirPort(originalPortsRef.current.redirPort)
-      setRedirEnabled(originalPortsRef.current.redirEnabled)
-      setTproxyPort(originalPortsRef.current.tproxyPort)
-      setTproxyEnabled(originalPortsRef.current.tproxyEnabled)
+      originalPortsRef.current = ports
+      restorePorts(ports)
       setOpen(true)
     },
     close: () => setOpen(false),
@@ -160,29 +141,7 @@ export const ClashPortViewer = forwardRef<ClashPortViewerRef>((_, ref) => {
           showNotice.error('settings.modals.clashPort.messages.portInUse', {
             port,
           })
-          if (original) {
-            setMixedPort(original.mixedPort)
-            setSocksPort(original.socksPort)
-            setSocksEnabled(original.socksEnabled)
-            setHttpPort(original.httpPort)
-            setHttpEnabled(original.httpEnabled)
-            setRedirPort(original.redirPort)
-            setRedirEnabled(original.redirEnabled)
-            setTproxyPort(original.tproxyPort)
-            setTproxyEnabled(original.tproxyEnabled)
-          } else {
-            setMixedPort(
-              verge?.verge_mixed_port ?? clashInfo?.mixed_port ?? 7897,
-            )
-            setSocksPort(verge?.verge_socks_port ?? 7898)
-            setSocksEnabled(verge?.verge_socks_enabled ?? false)
-            setHttpPort(verge?.verge_port ?? 7899)
-            setHttpEnabled(verge?.verge_http_enabled ?? false)
-            setRedirPort(verge?.verge_redir_port ?? 7895)
-            setRedirEnabled(verge?.verge_redir_enabled ?? false)
-            setTproxyPort(verge?.verge_tproxy_port ?? 7896)
-            setTproxyEnabled(verge?.verge_tproxy_enabled ?? false)
-          }
+          restorePorts(original ?? ports)
           return
         }
       } catch (error) {

@@ -16,6 +16,7 @@ import { exitApp } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
 import { queryClient } from '@/services/query-client'
 import { checkUpdateSafe as checkUpdate } from '@/services/update'
+import { getPortSettings } from '@/utils/account-ports'
 import getSystem from '@/utils/get-system'
 import { version } from '@root/package.json'
 
@@ -48,7 +49,8 @@ const SettingVergeAdvanced = ({ onError }: Props) => {
   const { verge, patchVerge, mutateVerge } = useVerge()
   const { clash, version: clashCoreVersion, mutateClash, patchClash } = useClash()
 
-  const { tray_event, verge_mixed_port } = verge ?? {}
+  const { tray_event } = verge ?? {}
+  const { mixedPort } = getPortSettings(verge, clash?.['mixed-port'])
   const { ipv6, 'allow-lan': allowLan, 'unified-delay': unifiedDelay } = clash ?? {}
 
   const [dnsSettingsEnabled, setDnsSettingsEnabled] = useState(() => verge?.enable_dns_settings ?? false)
@@ -339,7 +341,7 @@ const SettingVergeAdvanced = ({ onError }: Props) => {
           autoComplete="new-password"
           disabled={false}
           size="small"
-          value={verge_mixed_port ?? 7897}
+          value={mixedPort}
           sx={{ width: 100, input: { py: '7.5px', cursor: 'pointer' } }}
           onClick={(e) => {
             portRef.current?.open()

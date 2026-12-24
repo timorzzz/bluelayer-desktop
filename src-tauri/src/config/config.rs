@@ -179,7 +179,7 @@ impl Config {
     pub async fn generate() -> Result<()> {
         let (mut config, exists_keys, logs) = enhance::enhance().await;
 
-        sync_runtime_ports_from_verge(&mut config).await;
+        sync_runtime_ports_from_verge(&mut config, &Self::verge().await.latest_arc());
         sanitize_platform_inbounds(&mut config);
         sanitize_tunnels_proxy(&mut config);
         super::memory::protect_runtime(&mut config);
@@ -243,9 +243,7 @@ impl Config {
     }
 }
 
-async fn sync_runtime_ports_from_verge(config: &mut Mapping) {
-    let verge = Config::verge().await.latest_arc();
-
+pub(crate) fn sync_runtime_ports_from_verge(config: &mut Mapping, verge: &IVerge) {
     if let Some(port) = verge.verge_mixed_port {
         config.insert("mixed-port".into(), port.into());
     }
@@ -380,6 +378,63 @@ fn collect_names(config: &Mapping, list_key: &str, out: &mut HashSet<String>) {
         {
             out.insert(n.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::{IVerge, Mapping, Value, sync_runtime_ports_from_verge};
+    use std::{env, fs};
+
+    #[tokio::test]
+    async fn saved_ports_survive_repeated_loads_and_profile_overrides() -> anyhow::Result<()> {
+        let home = env::temp_dir().join(format!("bl-ports-{}", nanoid::nanoid!(12)));
+        fs::create_dir(&home)?;
+        scopeguard::defer! { let _ = fs::remove_dir_all(&home); }
+        let path = home.join("verge.yaml");
+        let mut preferences = IVerge::template();
+        assert_eq!(preferences.verge_mixed_port, Some(17897));
+        assert_eq!(preferences.verge_socks_port, Some(17898));
+        assert_eq!(preferences.verge_port, Some(17899));
+
+        for mixed in [7897, 24010, 17897, 65535] {
+            preferences.patch_config(&IVerge {
+                verge_mixed_port: Some(mixed),
+                verge_socks_enabled: Some(true),
+                verge_socks_port: Some(7898),
+                verge_http_enabled: Some(true),
+                verge_port: Some(7899),
+                #[cfg(not(target_os = "windows"))]
+                verge_redir_enabled: Some(true),
+                #[cfg(not(target_os = "windows"))]
+                verge_redir_port: Some(7895),
+                #[cfg(target_os = "linux")]
+                verge_tproxy_enabled: Some(true),
+                #[cfg(target_os = "linux")]
+                verge_tproxy_port: Some(7896),
+                ..IVerge::default()
+            });
+            preferences.save_to_path(&path).await?;
+            let saved = fs::read(&path)?;
+            for _ in 0..2 {
+                preferences = IVerge::load_from_path(&path).await?;
+                assert_eq!(preferences.verge_mixed_port, Some(mixed));
+                assert_eq!(fs::read(&path)?, saved);
+                let mut runtime: Mapping =
+                    serde_yaml_ng::from_str("mixed-port: 17897\nport: 17899\nsocks-port: 17898")?;
+                sync_runtime_ports_from_verge(&mut runtime, &preferences);
+                assert_eq!(runtime.get("mixed-port"), Some(&Value::from(mixed)));
+                assert_eq!(runtime.get("socks-port"), Some(&Value::from(7898)));
+                assert_eq!(runtime.get("port"), Some(&Value::from(7899)));
+                #[cfg(not(target_os = "windows"))]
+                assert_eq!(runtime.get("redir-port"), Some(&Value::from(7895)));
+                #[cfg(target_os = "linux")]
+                assert_eq!(runtime.get("tproxy-port"), Some(&Value::from(7896)));
+                // The next startup reads the preferences persisted on exit.
+                preferences.save_to_path(&path).await?;
+            }
+        }
+        Ok(())
     }
 }
 

@@ -311,12 +311,63 @@ mod memory_tests {
         let result = confirm_runtime(&socket, &serde_yaml_ng::from_str(&cleared)?, timeout).await;
         child.kill().await?;
         result.context("restart after clear")?;
+        verify_saved_mixed_port(&home, &socket, command, &cleared).await?;
         for entry in fs::read_dir(&home)? {
             let path = entry?.path();
             ensure!(
                 !matches!(path.extension().and_then(|ext| ext.to_str()), Some("yaml" | "yml")),
                 "Unexpected YAML file"
             );
+        }
+        Ok(())
+    }
+
+    async fn verify_saved_mixed_port(
+        home: &Path,
+        socket: &str,
+        command: impl Fn() -> Command,
+        base: &str,
+    ) -> Result<()> {
+        use crate::config::{IVerge, sync_runtime_ports_from_verge};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Only preferences are persisted. The core gets a fresh in-memory profile on each boot.
+        let settings = home.join("settings");
+        fs::create_dir(&settings)?;
+        let path = settings.join("verge.yaml");
+        let mut prefs = IVerge::template();
+        prefs.patch_config(&IVerge {
+            verge_mixed_port: Some(7897),
+            ..IVerge::default()
+        });
+        prefs.save_to_path(&path).await?;
+        for boot in 1..=2 {
+            let prefs = IVerge::load_from_path(&path).await?;
+            let mut expected: Mapping = serde_yaml_ng::from_str(base)?;
+            expected.insert("mixed-port".into(), 17897_u16.into());
+            sync_runtime_ports_from_verge(&mut expected, &prefs);
+            ensure!(
+                expected.get("mixed-port").and_then(|port| port.as_u64()) == Some(7897),
+                "Mixed port reset on boot {boot}"
+            );
+            let yaml = serde_yaml_ng::to_string(&expected)?;
+            let mut child = input::spawn_with_config(command(), &yaml).await?;
+            let result = async {
+                confirm_runtime(socket, &expected, Duration::from_secs(20)).await?;
+                // A SOCKS greeting confirms the listener without contacting any external host.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", 7897)).await?;
+                    stream.write_all(&[5, 1, 0]).await?;
+                    let mut reply = [0; 2];
+                    stream.read_exact(&mut reply).await?;
+                    ensure!(reply == [5, 0], "Unexpected mixed-port handshake");
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?
+            }
+            .await;
+            child.kill().await?;
+            result.with_context(|| format!("Saved mixed port 7897 on boot {boot}"))?;
         }
         Ok(())
     }

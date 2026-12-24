@@ -285,14 +285,6 @@ pub struct IVergeTheme {
 }
 
 impl IVerge {
-    #[cfg(not(target_os = "windows"))]
-    const LEGACY_REDIR_PORT: u16 = 7895;
-    #[cfg(target_os = "linux")]
-    const LEGACY_TPROXY_PORT: u16 = 7896;
-    const LEGACY_MIXED_PORT: u16 = 7897;
-    const LEGACY_SOCKS_PORT: u16 = 7898;
-    const LEGACY_HTTP_PORT: u16 = 7899;
-
     /// 有效的clash核心名称
     pub const VALID_CLASH_CORES: &'static [&'static str] = &["bluelayer-mihomo", "bluelayer-mihomo-alpha"];
 
@@ -304,54 +296,6 @@ impl IVerge {
             name => name,
         };
         Self::VALID_CLASH_CORES.iter().copied().find(|&id| id == name)
-    }
-
-    fn migrate_legacy_port(port: &mut Option<u16>, legacy: u16, isolated: u16) -> bool {
-        if *port == Some(legacy) {
-            *port = Some(isolated);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn normalize_legacy_clash_verge_ports(&mut self) -> bool {
-        let mut changed = Self::migrate_legacy_port(
-            &mut self.verge_mixed_port,
-            Self::LEGACY_MIXED_PORT,
-            network::ports::DEFAULT_MIXED,
-        );
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            changed |= Self::migrate_legacy_port(
-                &mut self.verge_redir_port,
-                Self::LEGACY_REDIR_PORT,
-                network::ports::DEFAULT_REDIR,
-            );
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            changed |= Self::migrate_legacy_port(
-                &mut self.verge_tproxy_port,
-                Self::LEGACY_TPROXY_PORT,
-                network::ports::DEFAULT_TPROXY,
-            );
-        }
-
-        changed |= Self::migrate_legacy_port(
-            &mut self.verge_socks_port,
-            Self::LEGACY_SOCKS_PORT,
-            network::ports::DEFAULT_SOCKS,
-        );
-        changed |= Self::migrate_legacy_port(
-            &mut self.verge_port,
-            Self::LEGACY_HTTP_PORT,
-            network::ports::DEFAULT_HTTP,
-        );
-
-        changed
     }
 
     /// 验证并修正配置文件中的clash_core值
@@ -405,36 +349,23 @@ impl IVerge {
 
     pub async fn new() -> Self {
         match dirs::verge_path() {
-            Ok(path) => match help::read_yaml::<Self>(&path).await {
-                Ok(mut config) => {
-                    // compatibility
-                    if let Some(start_page) = config.start_page.clone()
-                        && start_page == "/home"
-                    {
-                        config.start_page = Some(String::from("/"));
-                    }
-                    if config.normalize_legacy_clash_verge_ports() {
-                        logging!(
-                            info,
-                            Type::Config,
-                            "Detected legacy Clash Verge default ports, migrated to Bluelayer isolated defaults"
-                        );
-                        if let Err(err) = help::save_yaml(&path, &config, Some("# Bluelayer Config")).await {
-                            logging!(warn, Type::Config, "failed to save migrated Bluelayer ports: {err}");
-                        }
-                    }
-                    config
-                }
-                Err(err) => {
-                    logging!(error, Type::Config, "{err}");
-                    Self::template()
-                }
-            },
-            Err(err) => {
-                logging!(error, Type::Config, "{err}");
-                Self::template()
-            }
+            Ok(path) => Self::load_from_path(&path).await,
+            Err(err) => Err(err),
         }
+        .unwrap_or_else(|err| {
+            logging!(error, Type::Config, "{err}");
+            Self::template()
+        })
+    }
+
+    pub(crate) async fn load_from_path(path: &std::path::PathBuf) -> Result<Self> {
+        let mut config = help::read_yaml::<Self>(path).await?;
+        if config.start_page.as_deref() == Some("/home") {
+            config.start_page = Some(String::from("/"));
+        }
+        // A saved port can deliberately match an older default. Only the template
+        // selects initial ports. Loading preferences must never rewrite them.
+        Ok(config)
     }
 
     pub fn template() -> Self {
@@ -512,7 +443,11 @@ impl IVerge {
 
     /// Save IVerge App Config
     pub async fn save_file(&self) -> Result<()> {
-        help::save_yaml(&dirs::verge_path()?, &self, Some("# Clash Verge Config")).await
+        self.save_to_path(&dirs::verge_path()?).await
+    }
+
+    pub(crate) async fn save_to_path(&self, path: &std::path::PathBuf) -> Result<()> {
+        help::save_yaml(path, self, Some("# Clash Verge Config")).await
     }
 
     /// patch verge config

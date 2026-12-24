@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { getAccountPorts } from '../../src/utils/account-ports.ts'
+import { getAccountPorts, getPortSettings } from '../../src/utils/account-ports.ts'
 import { normalizeCoreConfig } from '../../src/utils/core-config.ts'
 
 const saved = {
@@ -14,6 +14,36 @@ const saved = {
 }
 const previous = normalizeCoreConfig({
   mode: 'rule', 'mixed-port': 17897, port: 17899, 'socks-port': 17898,
+})
+
+test('port settings use isolated defaults unless a live mixed port is available', () => {
+  assert.deepEqual(getPortSettings(undefined), {
+    mixedPort: 17897,
+    socksPort: 17898, socksEnabled: false,
+    httpPort: 17899, httpEnabled: false,
+    redirPort: 17895, redirEnabled: false,
+    tproxyPort: 17896, tproxyEnabled: false,
+  })
+  assert.equal(getPortSettings({}, 24030).mixedPort, 24030)
+  assert.equal(getPortSettings(saved, 17897).mixedPort, 24010)
+})
+
+test('explicit legacy port numbers survive a stale snapshot and disabled listeners', () => {
+  const settings = {
+    verge_mixed_port: 7897,
+    verge_socks_port: 7898, verge_socks_enabled: true,
+    verge_port: 7899, verge_http_enabled: false,
+    verge_redir_port: 7895, verge_redir_enabled: false,
+    verge_tproxy_port: 7896, verge_tproxy_enabled: true,
+  }
+  assert.deepEqual(getPortSettings(settings, previous.mixedPort), {
+    mixedPort: 7897,
+    socksPort: 7898, socksEnabled: true,
+    httpPort: 7899, httpEnabled: false,
+    redirPort: 7895, redirEnabled: false,
+    tproxyPort: 7896, tproxyEnabled: true,
+  })
+  assert.deepEqual(getAccountPorts(settings, previous), { http: 7897, socks: 7898 })
 })
 
 test('a mixed port change wins over remembered ports and a stale core snapshot', () => {

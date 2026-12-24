@@ -1,5 +1,20 @@
 import type { BaseConfig } from 'tauri-plugin-mihomo-api'
 
+// Match the native defaults only when the user has no saved value.
+export function getPortSettings(verge: IVergeConfig | undefined, liveMixedPort?: number) {
+  return {
+    mixedPort: verge?.verge_mixed_port ?? liveMixedPort ?? 17897,
+    socksPort: verge?.verge_socks_port ?? 17898,
+    socksEnabled: verge?.verge_socks_enabled ?? false,
+    httpPort: verge?.verge_port ?? 17899,
+    httpEnabled: verge?.verge_http_enabled ?? false,
+    redirPort: verge?.verge_redir_port ?? 17895,
+    redirEnabled: verge?.verge_redir_enabled ?? false,
+    tproxyPort: verge?.verge_tproxy_port ?? 17896,
+    tproxyEnabled: verge?.verge_tproxy_enabled ?? false,
+  }
+}
+
 const validPort = (port?: number) =>
   port !== undefined && Number.isInteger(port) && port > 0 && port <= 65535
     ? port
