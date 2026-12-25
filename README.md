@@ -1,26 +1,26 @@
 # Bluelayer 桌面客户端
 
-Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前源码为 `v1.0.7-beta.10`，已修复重启时把用户设置的 7897 改回 17897 的问题。下方测试安装包仍为 `v1.0.7-beta.9`。`v1.0.7-beta.4` 已由维护者确认在三个平台运行稳定。
+Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前源码和测试安装包均为 `v1.0.7-beta.10`。`v1.0.7-beta.4` 已由维护者确认在三个平台运行稳定。
 
-## 1.0.7-beta.9 测试安装包
+## 1.0.7-beta.10 测试安装包
 
-注册账号、找回密码先显示加载提示，网页就绪后再展示。余额到账后客户端关闭对应充值窗口，用户可以选择购买套餐或稍后处理。购买、升级或续费成功后，客户端核对套餐资料并同步内存线路。未开通套餐的用户也可以直接进入余额充值。
+本版修复重启后把用户设置的混合代理端口 7897 改回 17897 的问题。新安装仍默认使用 17897。如果旧版已经覆盖自定义端口，请在升级后重新设置并保存一次，再从托盘完全退出并重新启动，检查设置和个人中心显示的端口。
 
-升级前请从托盘完全退出旧客户端。请从[测试版 Releases 页面](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.9)下载。
+升级前请从托盘完全退出旧客户端。请从[测试版 Releases 页面](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.10)下载。
 
 | 平台 | 选择的安装包 |
 | --- | --- |
-| Windows x64 普通版 | [Bluelayer_1.0.7-beta.9_x64-setup.exe](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.9/Bluelayer_1.0.7-beta.9_x64-setup.exe) |
-| Windows x64 内置 WebView2 版 | [Bluelayer_1.0.7-beta.9_x64_fixed_webview2-setup.exe](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.9/Bluelayer_1.0.7-beta.9_x64_fixed_webview2-setup.exe) |
-| macOS Apple 芯片 | [Bluelayer_1.0.7-beta.9_arm64.dmg](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.9/Bluelayer_1.0.7-beta.9_arm64.dmg) |
-| macOS Intel | [Bluelayer_1.0.7-beta.9_x86_64.dmg](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.9/Bluelayer_1.0.7-beta.9_x86_64.dmg) |
-| Ubuntu amd64 | [Bluelayer_1.0.7-beta.9-1ubuntu22.04.1_amd64.deb](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.9/Bluelayer_1.0.7-beta.9-1ubuntu22.04.1_amd64.deb) |
+| Windows x64 普通版 | [Bluelayer_1.0.7-beta.10_x64-setup.exe](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.10/Bluelayer_1.0.7-beta.10_x64-setup.exe) |
+| Windows x64 内置 WebView2 版 | [Bluelayer_1.0.7-beta.10_x64_fixed_webview2-setup.exe](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.10/Bluelayer_1.0.7-beta.10_x64_fixed_webview2-setup.exe) |
+| macOS Apple 芯片 | [Bluelayer_1.0.7-beta.10_arm64.dmg](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.10/Bluelayer_1.0.7-beta.10_arm64.dmg) |
+| macOS Intel | [Bluelayer_1.0.7-beta.10_x86_64.dmg](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.10/Bluelayer_1.0.7-beta.10_x86_64.dmg) |
+| Ubuntu amd64 | [Bluelayer_1.0.7-beta.10-1ubuntu22.04.1_amd64.deb](https://github.com/timorzzz/bluelayer-desktop/releases/download/v1.0.7-beta.10/Bluelayer_1.0.7-beta.10-1ubuntu22.04.1_amd64.deb) |
 
 Windows 两个安装包任选其一。普通版使用系统 WebView2，如本机缺少运行时，可能需要联网安装。内置版自带 WebView2 133.0.3065.92 x64。
 
-Ubuntu 包以 22.04 的 glibc 2.35 为构建基线。在安装包所在目录运行 `sudo apt install ./Bluelayer_1.0.7-beta.9-1ubuntu22.04.1_amd64.deb`。两个 DMG 均为本地测试签名，未经 Apple 公证。
+Ubuntu 包以 22.04 的 glibc 2.35 为构建基线。在安装包所在目录运行 `sudo apt install ./Bluelayer_1.0.7-beta.10-1ubuntu22.04.1_amd64.deb`。两个 DMG 均为本地测试签名，未经 Apple 公证。
 
-五个文件的 SHA-256 见[校验清单](docs/SHA256SUMS-1.0.7-beta.9.txt)。[上一版 beta.8 安装包](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.8)继续保留。
+五个文件的 SHA-256 见[校验清单](docs/SHA256SUMS-1.0.7-beta.10.txt)。[上一版 beta.9 安装包](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.9)继续保留。
 
 ## 开发与打包
 
