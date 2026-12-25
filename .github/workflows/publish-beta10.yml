@@ -1,0 +1,203 @@
+name: Verify and publish Bluelayer 1.0.7-beta.10
+on:
+  push:
+    branches: [packaging/desktop-1.0.7-beta.10]
+    paths: ['.github/workflows/publish-beta10.yml']
+permissions:
+  actions: read
+  contents: read
+env:
+  SOURCE: 0dee07bb4082627503a1105b40bafd3921f3f38a
+  RELEASE_TAG: v1.0.7-beta.10
+  GH_REPO: ${{ github.repository }}
+  BUILD_COMMIT: 48f24c2da8d8a2f4b6213e103599c47c9a9a5e90
+  RUN_WINDOWS: '51796899494'
+  ARM_COMMIT: 6351d459501d24577a08d41718f139323dacd513
+  RUN_MAC_ARM: '51799294338'
+  RUN_MAC_INTEL: '51796899494'
+  RUN_UBUNTU: '51796899494'
+jobs:
+  smoke:
+    name: Verify standard Windows setup and system WebView2
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Retrieve standard installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Only the Apple silicon job was cancelled before starting. Gate on each producing job separately.
+          gh api "repos/$GH_REPO/actions/runs/$RUN_WINDOWS" | jq -e --arg commit "$BUILD_COMMIT" '(.head_sha==$commit) and (.status=="completed") and (.head_branch=="packaging/desktop-1.0.7-beta.10") and (.path==".github/workflows/desktop-beta10.yml")'
+          gh api "repos/$GH_REPO/actions/runs/$RUN_WINDOWS/jobs?per_page=100" | jq -e '
+            (.jobs | length == 5) and
+            ([.jobs[] | select(.conclusion=="success") | .name] | sort) ==
+              (["Windows x64 standard and fixed WebView2","DMG on x86_64","Build with Jammy glibc and check all ELF binaries","Install exact artifact and launch desktop on Ubuntu 22.04"] | sort) and
+            ([.jobs[] | select(.name=="DMG on arm64" and .conclusion=="cancelled" and (.steps|length)==0)] | length == 1)'
+          gh api "repos/$GH_REPO/actions/runs/$RUN_MAC_ARM" | jq -e --arg commit "$ARM_COMMIT" '(.head_sha==$commit) and (.conclusion=="success") and (.head_branch=="packaging/desktop-1.0.7-beta.10") and (.path==".github/workflows/arm64-beta10.yml")'
+          gh run download "$RUN_WINDOWS" -n Bluelayer-windows-x64
+          tr -d '\r' < SHA256.txt | sha256sum -c -
+      - name: Install and launch standard setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Start-Process -FilePath (Resolve-Path 'Bluelayer_1.0.7-beta.10_x64-setup.exe').Path -ArgumentList '/S' -PassThru
+          if (!$setup.WaitForExit(240000) -or $setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
+          $root = Join-Path $env:ProgramFiles 'Bluelayer'
+          if (Get-ChildItem $root -Recurse -Filter msedgewebview2.exe) { throw 'Fixed runtime in standard setup' }
+          $desktop = Get-Item -LiteralPath "$root\bluelayer.exe"
+          Write-Host "Windows app product version $($desktop.VersionInfo.ProductVersion)"
+          if ($desktop.VersionInfo.ProductVersion -ne '1.0.7-beta.10') { throw 'Unexpected installed app version' }
+          $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($desktop.FullName))
+          try {
+            $reader.BaseStream.Position = 60
+            $reader.BaseStream.Position = $reader.ReadInt32() + 4
+            if ($reader.ReadUInt16() -ne 0x8664) { throw 'Expected AMD64 application' }
+          } finally { $reader.Dispose() }
+          # This disposable hosted runner has no user data. Seed the saved value from the reported upgrade case.
+          $settingsDir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'uk.bluelayer.client'
+          $settingsFile = Join-Path $settingsDir 'verge.yaml'
+          if (Test-Path -LiteralPath $settingsFile) { throw 'Expected a fresh runner profile' }
+          New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+          @('clash_core: bluelayer-mihomo', 'verge_mixed_port: 7897', 'enable_system_proxy: false', 'enable_tun_mode: false') | Set-Content -LiteralPath $settingsFile -Encoding utf8NoBOM
+          $network = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+          if (7897 -in $network.GetActiveTcpListeners().Port) { throw 'Port 7897 already in use before launch' }
+          $app = Start-Process -FilePath "$root\bluelayer.exe" -WorkingDirectory $root -PassThru
+          try {
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep -Seconds 2
+              $app.Refresh()
+              if ($app.HasExited) { throw "App exited $($app.ExitCode)" }
+              $wv = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.ParentProcessId -eq $app.Id }
+              if ($wv -and $app.Responding -and (7897 -in $network.GetActiveTcpListeners().Port)) {
+                Write-Host "Standard setup installed. WebView2 path: $($wv.ExecutablePath)"
+                Start-Sleep -Seconds 5
+                $app.Refresh()
+                if ($app.HasExited -or !$app.Responding) { throw 'App is not responding' }
+                if (!(Select-String -LiteralPath $settingsFile -Pattern '^verge_mixed_port:\s*7897\s*$' -Quiet)) { throw 'Mixed port preference changed on startup' }
+                $tcp = [Net.Sockets.TcpClient]::new()
+                try {
+                  $tcp.ReceiveTimeout = 5000
+                  $tcp.SendTimeout = 5000
+                  $tcp.Connect('127.0.0.1', 7897)
+                  $stream = $tcp.GetStream()
+                  $stream.Write([byte[]](5,1,0),0,3)
+                  if ($stream.ReadByte() -ne 5 -or $stream.ReadByte() -ne 0) { throw 'Mixed port SOCKS5 handshake failed' }
+                  Write-Host 'PASS saved 7897 remained on disk and accepted a SOCKS5 greeting after cold start'
+                } finally { $tcp.Dispose() }
+                Write-Host 'PASS standard setup'
+                return
+              }
+            }
+            throw 'Did not observe the Bluelayer window, system WebView2 and saved port 7897 together'
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+          }
+  publish:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check source identity and all five package hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = timorzzz/bluelayer-desktop
+          test "$(node -p 'require("./package.json").version')" = 1.0.7-beta.10
+          gh api "repos/$GH_REPO" --jq .private | grep -qx false
+          test "$RUN_WINDOWS" = "$RUN_UBUNTU"
+          test "$RUN_WINDOWS" = "$RUN_MAC_INTEL"
+          # Only the Apple silicon job was cancelled before starting. Gate on each producing job separately.
+          gh api "repos/$GH_REPO/actions/runs/$RUN_WINDOWS" | jq -e --arg commit "$BUILD_COMMIT" '(.head_sha==$commit) and (.status=="completed") and (.head_branch=="packaging/desktop-1.0.7-beta.10") and (.path==".github/workflows/desktop-beta10.yml")'
+          gh api "repos/$GH_REPO/actions/runs/$RUN_WINDOWS/jobs?per_page=100" | jq -e '
+            (.jobs | length == 5) and
+            ([.jobs[] | select(.conclusion=="success") | .name] | sort) ==
+              (["Windows x64 standard and fixed WebView2","DMG on x86_64","Build with Jammy glibc and check all ELF binaries","Install exact artifact and launch desktop on Ubuntu 22.04"] | sort) and
+            ([.jobs[] | select(.name=="DMG on arm64" and .conclusion=="cancelled" and (.steps|length)==0)] | length == 1)'
+          gh api "repos/$GH_REPO/actions/runs/$RUN_MAC_ARM" | jq -e --arg commit "$ARM_COMMIT" '(.head_sha==$commit) and (.conclusion=="success") and (.head_branch=="packaging/desktop-1.0.7-beta.10") and (.path==".github/workflows/arm64-beta10.yml")'
+          git merge-base --is-ancestor "$SOURCE" "$BUILD_COMMIT"
+          git diff --exit-code "$SOURCE" "$BUILD_COMMIT" -- . ':(exclude)docs/change-records/**' ':(exclude)packaging/beta10/**' ':(exclude).github/workflows/desktop-beta10.yml'
+          git merge-base --is-ancestor "$BUILD_COMMIT" "$ARM_COMMIT"
+          git diff --exit-code "$BUILD_COMMIT" "$ARM_COMMIT" -- . ':(exclude)docs/change-records/**' ':(exclude).github/workflows/arm64-beta10.yml'
+          git diff --exit-code "$ARM_COMMIT" HEAD -- . ':(exclude)docs/change-records/**' ':(exclude).github/workflows/publish-beta10.yml'
+          mkdir upload
+          fetch_package() {
+            local run=$1 artifact=$2 name=$3 manifest=$4
+            local source
+            source=$(gh api "repos/$GH_REPO/actions/runs/$run" --jq .head_sha)
+            git diff --exit-code "$SOURCE" "$source" -- src src-tauri crates scripts Cargo.lock Cargo.toml package.json pnpm-lock.yaml
+            gh run download "$run" -n "$artifact" -D "incoming/$artifact"
+            (
+              cd "incoming/$artifact"
+              test -s "$name"
+              test "$(awk 'END {print NR}' "$manifest")" -eq 1
+              hash=$(awk 'NR==1{print tolower($1)}' "$manifest")
+              printf '%s  %s\n' "$hash" "$name" | sha256sum -c -
+            )
+            cp "incoming/$artifact/$name" upload/
+          }
+          fetch_package "$RUN_WINDOWS" Bluelayer-windows-x64 Bluelayer_1.0.7-beta.10_x64-setup.exe SHA256.txt
+          fixed=Bluelayer_1.0.7-beta.10_x64_fixed_webview2-setup.exe
+          fetch_package "$RUN_WINDOWS" Bluelayer-windows-webview2 "$fixed" "$fixed.sha256"
+          fetch_package "$RUN_MAC_ARM" Bluelayer-macos-arm64 Bluelayer_1.0.7-beta.10_arm64.dmg SHA256.txt
+          fetch_package "$RUN_MAC_INTEL" Bluelayer-macos-x86_64 Bluelayer_1.0.7-beta.10_x86_64.dmg SHA256.txt
+          fetch_package "$RUN_UBUNTU" Bluelayer-ubuntu-amd64 Bluelayer_1.0.7-beta.10-1ubuntu22.04.1_amd64.deb SHA256.txt
+          test "$(dpkg-deb -f upload/*.deb Version)" = '1.0.7-beta.10-1ubuntu22.04.1'
+          test "$(find upload -maxdepth 1 -type f | wc -l)" -eq 5
+          (cd upload && sha256sum *.deb *.exe *.dmg | tee SHA256SUMS-1.0.7-beta.10.txt)
+      - name: Publish the test release and verify each public download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat >description.md <<'NOTES'
+          ## Bluelayer 桌面版 1.0.7-beta.10
+
+          本版供真机测试。升级前请从托盘完全退出旧客户端。
+
+          ### 本版改动
+
+          - 修复保存混合代理端口 7897 后，重启客户端又变回 17897 的问题。首次安装仍默认使用 17897。
+          - 保留用户明确设置的 SOCKS 7898、HTTP 7899 和系统支持的 Redir 7895、TProxy 7896。
+          - 如果旧版已将端口覆盖为 17897，升级后请手动将端口设为 7897 并保存一次。
+
+          ### 选择安装包
+
+          - Windows x64 任选一份。普通版使用系统 WebView2，缺少运行库时可能需要联网。文件名含 `fixed_webview2` 的版本内置 Microsoft WebView2 133.0.3065.92 x64。
+          - macOS 的 Apple 芯片选择 `arm64.dmg`，Intel 选择 `x86_64.dmg`。两份 DMG 均为本地测试签名，未经 Apple 公证。
+          - Ubuntu 22.04 及以上的 amd64 系统可在下载目录运行 `sudo apt install ./Bluelayer_1.0.7-beta.10-1ubuntu22.04.1_amd64.deb`。
+
+          ### 建议测试
+
+          确认 7897 未被占用，在端口设置中保存 7897。从托盘完全退出并重新打开两次，确认端口仍是 7897。再刷新订阅并检查端口。未启用独立 HTTP 和 SOCKS 端口时，个人中心也应显示 7897。
+
+          下载后可用本页的 `SHA256SUMS-1.0.7-beta.10.txt` 校验。
+          NOTES
+          ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG" || { echo "Existing tag, refusing replacement"; exit 1; }
+          gh release create "$RELEASE_TAG" --target "$SOURCE" --title 'Bluelayer 1.0.7-beta.10' --prerelease --latest=false --notes-file description.md upload/*
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" > release.json
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$SOURCE"
+          mkdir downloaded
+          for path in upload/*; do
+            name="${path##*/}"
+            url=$(jq -er --arg n "$name" '.assets[] | select(.name==$n) | .browser_download_url' release.json)
+            test "$url" = "https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/$name"
+            curl --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors --fail --location --silent --show-error -o "downloaded/$name" "$url"
+          done
+          cmp upload/SHA256SUMS-1.0.7-beta.10.txt downloaded/SHA256SUMS-1.0.7-beta.10.txt
+          (cd downloaded && sha256sum -c SHA256SUMS-1.0.7-beta.10.txt)
+          jq -e '(.draft==false) and .prerelease and (.assets | length==6)' release.json
+          for path in upload/*; do
+            digest="sha256:$(sha256sum "$path" | cut -d' ' -f1)"
+            jq -ce --arg n "${path##*/}" --arg d "$digest" '.assets[] | select(.name==$n and .state=="uploaded" and (.digest==null or .digest==$d)) | {name,size,digest:$d,url:.browser_download_url}' release.json
+          done
+          jq -r .html_url release.json
