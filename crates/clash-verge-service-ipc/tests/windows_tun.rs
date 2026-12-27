@@ -1,4 +1,4 @@
-//! Exercise the packaged daemon on a disposable Windows host without registering a service.
+//! Exercise the packaged daemon on a disposable Windows host after installing the Windows service.
 #![cfg(all(windows, feature = "client"))]
 
 use anyhow::{Context as _, Result, ensure};
@@ -15,19 +15,14 @@ use tokio::{
 };
 
 #[tokio::test]
-async fn packaged_daemon_runs_both_tun_cores() -> Result<()> {
+async fn installed_service_runs_both_tun_cores() -> Result<()> {
     if env::var("BLUELAYER_TUN_TEST_RUNNER").as_deref() != Ok("github-hosted") {
         return Ok(());
     }
-    ensure!(probe_availability().await? == ServiceAvailability::NotInstalled);
-    let original = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../original")
-        .canonicalize()?;
-    let daemon = original.join("resources/bluelayer-mihomo-service.exe");
-    ensure!(daemon.is_file(), "Missing packaged service");
+    let original = std::path::PathBuf::from(env::var("BLUELAYER_INSTALLED_ROOT")?);
+    ensure!(original.join("bluelayer.exe").is_file());
     let root = env::temp_dir().join(format!("bl-service-tun-{}", std::process::id()));
     fs::create_dir(&root)?;
-    let mut child = Command::new(daemon).current_dir(&root).kill_on_drop(true).spawn()?;
     let result = async {
         set_config(Some(IpcConfig {
             default_timeout: Duration::from_millis(150),
@@ -47,6 +42,7 @@ async fn packaged_daemon_runs_both_tun_cores() -> Result<()> {
             version.code == 0 && version.data.as_deref() == Some(VERSION),
             "Service version mismatch"
         );
+        println!("IPC ready: service version matched");
         for (core, device) in [
             ("bluelayer-mihomo", "BLServiceA"),
             ("bluelayer-mihomo-alpha", "BLServiceB"),
@@ -67,7 +63,6 @@ async fn packaged_daemon_runs_both_tun_cores() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    child.kill().await?;
     let _ = fs::remove_dir_all(root);
     result
 }
@@ -95,6 +90,7 @@ async fn exercise(original: &Path, root: &Path, core: &str, device: &str) -> Res
         },
     };
     ensure!(start_clash(&payload).await?.code == 0, "Service start rejected");
+    let started = std::time::Instant::now();
     let script =
         format!("if ((Get-NetAdapter -Name '{device}' -ErrorAction SilentlyContinue).Status -ne 'Up') {{exit 1}}");
     timeout(Duration::from_secs(50), async {
@@ -119,6 +115,7 @@ async fn exercise(original: &Path, root: &Path, core: &str, device: &str) -> Res
     })
     .await
     .context("Adapter or port not ready")??;
+    println!("DEVICE {device} ready_ms={}", started.elapsed().as_millis());
     ensure!(sync_runtime(&yaml).await?.code == 0, "Service sync rejected");
     Ok(())
 }

@@ -1,0 +1,41 @@
+name: Windows TUN reinstall regression
+on:
+  push:
+    branches: [test/windows-reinstall-tun-beta9]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reinstall:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [x64, x64_fixed_webview2]
+    env:
+      INSTALLER: Bluelayer_1.0.7-beta.9_${{ matrix.package }}-setup.exe
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.91.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download verified original installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v1.0.7-beta.9 -p "$INSTALLER"
+          grep -F "  $INSTALLER" docs/SHA256SUMS-1.0.7-beta.9.txt | tr -d '\r' | sha256sum -c -
+      - name: Prepare IPC test
+        shell: bash
+        run: |
+          rustup toolchain install 1.91.0 --profile minimal
+          cargo test --locked -p clash_verge_service_ipc --features client --test windows_tun --no-run
+      - name: Custom install, service, TUN, uninstall and default install
+        shell: pwsh
+        env:
+          BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
+        run: ./scripts/tests/windows-reinstall-tun.ps1
