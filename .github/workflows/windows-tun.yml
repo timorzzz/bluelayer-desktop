@@ -1,0 +1,33 @@
+name: Check Windows TUN with packaged cores
+on:
+  workflow_dispatch:
+  push:
+    branches: [development/desktop-1.0.7-beta.11]
+    paths: ['scripts/tests/windows-tun-smoke.mjs', '.github/workflows/windows-tun.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+      - name: Check and extract the released beta.10 Windows cores
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          src=Bluelayer_1.0.7-beta.10_x64-setup.exe
+          gh release download v1.0.7-beta.10 -p "$src"
+          grep -F "  $src" docs/SHA256SUMS-1.0.7-beta.10.txt | tr -d '\r' | sha256sum -c -
+          7z x -y -ooriginal "$src"
+      - name: Verify TUN creation, IPC and teardown on a disposable Windows VM
+        env:
+          BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
+        run: node scripts/tests/windows-tun-smoke.mjs
