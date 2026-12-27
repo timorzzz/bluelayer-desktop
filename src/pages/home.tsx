@@ -22,7 +22,7 @@ import { HomeRouteOption, useHomeRoutes } from '@/hooks/use-home-routes'
 import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useSystemState } from '@/hooks/use-system-state'
 import { useTrafficData } from '@/hooks/use-traffic-data'
-import { useTunMode } from '@/hooks/use-tun-mode'
+import { useTunMode, WINDOWS_TUN_HINT } from '@/hooks/use-tun-mode'
 import { useVerge } from '@/hooks/use-verge'
 import { useAppData } from '@/providers/app-data-context'
 import { getIpInfo } from '@/services/api'
@@ -193,7 +193,7 @@ const RouteFlag = ({ countryCode, size = 28 }: { countryCode: string; size?: num
 
 const HomePage = () => {
   const { verge } = useVerge()
-  const { enabled: tunEnabled, setTunMode } = useTunMode()
+  const { enabled: tunEnabled, setTunMode, windows } = useTunMode()
   const { isTunModeAvailable } = useSystemState()
   const { session, resumedFromLightweight } = useBluelayerState()
   const { clashConfig, refreshClashConfig, refreshProxy } = useAppData()
@@ -333,7 +333,7 @@ const HomePage = () => {
   const onToggleTunMode = useLockFn(async () => {
     if (isPreparingRoutes || pendingMode) return
     if (!tunEnabled && !isTunModeAvailable) {
-      showNotice.info('当前系统未安装虚拟网卡服务')
+      showNotice.info(windows ? WINDOWS_TUN_HINT : '当前系统未安装虚拟网卡服务')
       return
     }
     setIsSwitchingTun(true)

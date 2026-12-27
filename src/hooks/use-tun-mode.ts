@@ -3,6 +3,9 @@ import { useAppData } from '@/providers/app-data-context'
 import { queryClient } from '@/services/query-client'
 import getSystem from '@/utils/get-system'
 
+export const WINDOWS_TUN_HINT =
+  '请在“设置”中点击“虚拟网卡模式”旁的扳手安装或启动服务，或完全退出后以管理员身份运行 Bluelayer。'
+
 export const useTunMode = () => {
   const { verge, patchVerge } = useVerge()
   const { clashConfig, refreshClashConfig } = useAppData()
@@ -30,5 +33,5 @@ export const useTunMode = () => {
     }
   }
 
-  return { enabled, setTunMode }
+  return { enabled, setTunMode, windows }
 }

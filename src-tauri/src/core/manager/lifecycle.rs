@@ -8,31 +8,62 @@ use clash_verge_logging::{Type, logging};
 use scopeguard::defer;
 use tauri_plugin_clash_verge_sysinfo;
 
+/// A TUN launch is selected and checked before stopping the old process.
+/// Never silently downgrade a verified service launch to a user process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Launch {
+    Service,
+    Sidecar,
+    #[cfg(any(windows, test))]
+    TunService,
+    #[cfg(any(windows, test))]
+    TunAdmin,
+}
+
+impl Launch {
+    pub(super) fn startup_timeout(self) -> std::time::Duration {
+        match self {
+            #[cfg(any(windows, test))]
+            Self::TunService | Self::TunAdmin => super::windows_tun::ADAPTER_TIMEOUT,
+            _ => std::time::Duration::from_secs(10),
+        }
+    }
+}
+
 impl CoreManager {
     pub async fn start_core(&self) -> Result<()> {
         let _guard = self.lifecycle.lock().await;
         if *self.get_running_mode() == RunningMode::Sidecar {
             return Ok(());
         }
-        self.start_inner().await
+        self.start_inner(self.prepare_startup().await?).await
     }
 
-    async fn start_inner(&self) -> Result<()> {
+    pub(super) async fn start_inner(&self, launch: Launch) -> Result<()> {
         let core = Config::verge().await.latest_arc().get_valid_clash_core();
         let yaml = Config::runtime_yaml().await?;
-        self.start_named(&core, &yaml).await
+        self.start_named(&core, &yaml, launch).await
     }
 
-    pub(super) async fn start_named(&self, core: &str, yaml: &str) -> Result<()> {
+    pub(super) async fn start_named(&self, core: &str, yaml: &str, launch: Launch) -> Result<()> {
         defer! {
             self.after_core_process();
         }
 
-        let mode = self.prepare_startup().await;
         anyhow::ensure!(!Handle::global().is_exiting(), "Application is exiting");
-        match mode {
-            RunningMode::Service => self.start_core_by_service(core, yaml).await,
-            RunningMode::NotRunning | RunningMode::Sidecar => self.start_core_by_sidecar(core, yaml).await,
+        match launch {
+            Launch::Service => self.start_core_by_service(core, yaml).await,
+            Launch::Sidecar => self.start_core_by_sidecar(core, yaml).await,
+            #[cfg(any(windows, test))]
+            Launch::TunAdmin => self.start_core_by_sidecar(core, yaml).await,
+            #[cfg(any(windows, test))]
+            Launch::TunService => {
+                logging!(info, Type::Core, "Starting core in verified service mode");
+                // The daemon can start a watchdog even if the reply is lost.
+                // Rollback and quit must obtain a stop ACK before replacing it.
+                self.set_running_mode(RunningMode::Service);
+                crate::core::service::start_with_existing_service(core, yaml).await
+            }
         }
     }
 
@@ -64,66 +95,33 @@ impl CoreManager {
 
     /// Caller owns the lifecycle lock and restores its original selection after verification.
     pub(super) async fn restart_inner(&self) -> Result<()> {
+        let launch = self.prepare_startup().await?;
         logging!(info, Type::Core, "Restarting core");
         self.stop_inner().await?;
-        self.start_inner().await
+        self.start_inner(launch).await
     }
 
-    async fn prepare_startup(&self) -> RunningMode {
-        #[cfg(target_os = "windows")]
-        self.wait_for_service_if_needed().await;
-
-        let value = SERVICE_MANAGER.lock().await.current();
-        match value {
-            ServiceStatus::Ready => RunningMode::Service,
-            _ => RunningMode::Sidecar,
+    pub(super) async fn prepare_startup(&self) -> Result<Launch> {
+        // Rollback restores the committed runtime while the preference draft
+        // can still say "enable". Only the document being launched matters.
+        #[cfg(windows)]
+        if Config::runtime()
+            .await
+            .latest_arc()
+            .config
+            .as_ref()
+            .is_some_and(super::windows_tun::enabled)
+        {
+            return self.windows_tun_launch().await;
         }
+        Ok(match SERVICE_MANAGER.lock().await.current() {
+            ServiceStatus::Ready => Launch::Service,
+            _ => Launch::Sidecar,
+        })
     }
 
     fn after_core_process(&self) {
         let app_handle = Handle::app_handle();
         tauri_plugin_clash_verge_sysinfo::set_app_core_mode(app_handle, self.get_running_mode().to_string());
-    }
-
-    #[cfg(target_os = "windows")]
-    async fn wait_for_service_if_needed(&self) {
-        use crate::{config::Config, constants::timing, core::service};
-        use backon::{ConstantBuilder, Retryable as _};
-
-        let needs_service = Config::verge().await.latest_arc().enable_tun_mode.unwrap_or(false);
-
-        if !needs_service {
-            return;
-        }
-
-        let max_times = timing::SERVICE_WAIT_MAX.as_millis() / timing::SERVICE_WAIT_INTERVAL.as_millis();
-        let backoff = ConstantBuilder::default()
-            .with_delay(timing::SERVICE_WAIT_INTERVAL)
-            .with_max_times(max_times as usize);
-
-        let _ = (|| async {
-            let mut manager = SERVICE_MANAGER.lock().await;
-
-            if matches!(manager.current(), ServiceStatus::Ready) {
-                return Ok(());
-            }
-
-            // If the service IPC path is not ready yet, treat it as transient and retry.
-            // Running init/refresh too early can mark service state unavailable and break later config reloads.
-            if !service::is_service_ipc_path_exists() {
-                return Err(anyhow::anyhow!("Service IPC not ready"));
-            }
-
-            manager.init().await?;
-            let _ = manager.refresh().await;
-
-            if matches!(manager.current(), ServiceStatus::Ready) {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!("Service not ready"))
-            }
-        })
-        .retry(backoff)
-        .await;
     }
 }

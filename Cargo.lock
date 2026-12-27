@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "bluelayer"
-version = "1.0.7-beta.10"
+version = "1.0.7-beta.11"
 dependencies = [
  "aes-gcm",
  "anyhow",

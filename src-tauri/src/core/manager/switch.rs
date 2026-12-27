@@ -14,7 +14,6 @@ use std::{
     fs,
     io::{self, Write as _},
     path::Path,
-    time::Duration,
 };
 
 impl CoreManager {
@@ -44,11 +43,13 @@ impl CoreManager {
         logging_error!(Type::Core, Config::profiles().await.data_arc().save_file().await);
         let choices = SavedChoices::capture().await;
         ensure!(!Handle::global().is_exiting(), "应用正在退出");
+        let launch = self.prepare_startup().await?;
         self.stop_inner().await.context("无法停止当前内核")?;
 
         let start = async |core: &str| {
-            self.start_named(core, &yaml).await.context("内核启动失败")?;
-            confirm_runtime(socket, config, Duration::from_secs(10))
+            self.start_named(core, &yaml, launch).await.context("内核启动失败")?;
+            Handle::global()
+                .until_exit(confirm_runtime(socket, config, launch.startup_timeout()))
                 .await
                 .context("内核运行配置未生效")
         };
@@ -128,6 +129,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::future::ready;
+    use std::time::Duration;
 
     #[test]
     fn only_known_ids_or_their_exact_legacy_aliases_are_accepted() {

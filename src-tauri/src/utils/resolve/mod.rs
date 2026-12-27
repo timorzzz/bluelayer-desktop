@@ -9,7 +9,7 @@ use crate::{
         handle::Handle,
         hotkey::Hotkey,
         logger::Logger,
-        service::{SERVICE_MANAGER, ServiceManager, is_service_ipc_path_exists},
+        service::{self, SERVICE_MANAGER, ServiceManager},
         sysopt,
         tray::Tray,
     },
@@ -182,9 +182,21 @@ pub(super) async fn init_verge_config() {
     logging_error!(Type::Setup, Config::init_config().await);
 }
 
+async fn startup_service_available() -> bool {
+    #[cfg(windows)]
+    {
+        // Windows named pipes need a live handshake, even if a file check fails.
+        service::is_service_available().await.unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        service::is_service_ipc_path_exists()
+    }
+}
+
 pub(super) async fn init_service_manager() {
     clash_verge_service_ipc::set_config(Some(ServiceManager::config())).await;
-    if !is_service_ipc_path_exists() {
+    if !startup_service_available().await {
         return;
     }
     if SERVICE_MANAGER.lock().await.init().await.is_ok() {
@@ -218,8 +230,8 @@ pub(super) async fn reset_stale_proxy_and_tun_state() {
 
     logging_error!(Type::Setup, sysopt::Sysopt::global().reset_sysproxy().await);
 
-    if tun_enabled && crate::core::service::is_service_ipc_path_exists() {
-        logging_error!(Type::Setup, crate::core::service::stop_core_by_service().await);
+    if tun_enabled && startup_service_available().await {
+        logging_error!(Type::Setup, service::stop_core_by_service().await);
     }
 
     #[cfg(target_os = "macos")]

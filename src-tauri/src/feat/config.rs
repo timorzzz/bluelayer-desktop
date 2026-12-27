@@ -218,6 +218,21 @@ async fn process_terminated_flags(update_flags: UpdateFlags, patch: &IVerge) -> 
 
     #[cfg(target_os = "windows")]
     if patch.enable_tun_mode.is_some() {
+        // Mihomo's reload endpoint does not move the external controller.
+        if let Some(controller) = patch.enable_external_controller {
+            anyhow::ensure!(
+                controller
+                    == Config::verge()
+                        .await
+                        .data_arc()
+                        .enable_external_controller
+                        .unwrap_or(false),
+                "请分开保存外部控制器和虚拟网卡设置"
+            );
+        }
+        // Apply a combined port + TUN edit in one verified transaction. Starting
+        // the draft first would stop the working core before checking privileges.
+        update_flags.remove(UpdateFlags::RESTART_CORE);
         update_flags.remove(UpdateFlags::SYSTRAY_MENU);
         schedule_windows_tray_menu_refresh_for_tun();
     }

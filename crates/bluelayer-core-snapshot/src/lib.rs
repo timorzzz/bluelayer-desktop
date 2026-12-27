@@ -85,8 +85,13 @@ async fn read_with_timeout(socket: &str, kind: CoreSnapshotKind, timeout: Durati
 /// Reload via the same local pipe/socket as snapshots. Never send a path or an
 /// empty payload: Mihomo interprets either as a request to read a config file.
 pub async fn reload_config_at(socket: &str, yaml: &str) -> Result<(), SnapshotError> {
+    reload_config_with_timeout(socket, yaml, Duration::from_secs(15)).await
+}
+
+/// Windows may need to provision the adapter before replying to the PUT.
+pub async fn reload_config_with_timeout(socket: &str, yaml: &str, timeout: Duration) -> Result<(), SnapshotError> {
     let request = reload_request(yaml)?;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(timeout, async {
         exchange(connect(socket).await?, request).await.map(|_| ())
     })
     .await

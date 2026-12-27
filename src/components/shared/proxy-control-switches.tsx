@@ -18,7 +18,7 @@ import { useServiceInstaller } from '@/hooks/use-service-installer'
 import { useServiceUninstaller } from '@/hooks/use-service-uninstaller'
 import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useSystemState } from '@/hooks/use-system-state'
-import { useTunMode } from '@/hooks/use-tun-mode'
+import { useTunMode, WINDOWS_TUN_HINT } from '@/hooks/use-tun-mode'
 import { showNotice } from '@/services/notice-service'
 
 interface ProxySwitchProps {
@@ -130,7 +130,7 @@ const ProxyControlSwitches = ({
   noRightPadding = false,
 }: ProxySwitchProps) => {
   const { t } = useTranslation()
-  const { enabled: tunEnabled, setTunMode } = useTunMode()
+  const { enabled: tunEnabled, setTunMode, windows } = useTunMode()
   const { installServiceAndRestartCore } = useServiceInstaller()
   const { uninstallServiceAndRestartCore } = useServiceUninstaller()
   const { indicator: systemProxyIndicator, toggleSystemProxy } =
@@ -148,6 +148,7 @@ const ProxyControlSwitches = ({
 
   const handleTunToggle = async (value: boolean) => {
     if (value && !isTunModeAvailable) {
+      if (windows) throw new Error(WINDOWS_TUN_HINT)
       const msgKey = 'settings.sections.proxyControl.tooltips.tunUnavailable'
       showErrorNotice(msgKey)
       throw new Error(t(msgKey))
@@ -201,17 +202,18 @@ const ProxyControlSwitches = ({
           infoTitle={t('settings.sections.proxyControl.tooltips.tunMode')}
           onInfoClick={() => tunRef.current?.open()}
           onToggle={handleTunToggle}
-          onError={onError}
-          disabled={!isTunModeAvailable && !tunEnabled}
+          onError={(error) => {
+            if (windows) showNotice.error('虚拟网卡切换失败', error)
+            onError?.(error)
+          }}
+          disabled={!windows && !isTunModeAvailable && !tunEnabled}
           highlight={tunEnabled}
           extraIcons={
             <>
               {!isTunModeAvailable && (
                 <>
                   <TooltipIcon
-                    title={t(
-                      'settings.sections.proxyControl.tooltips.tunUnavailable',
-                    )}
+                    title={windows ? WINDOWS_TUN_HINT : t('settings.sections.proxyControl.tooltips.tunUnavailable')}
                     icon={WarningRounded}
                     sx={{ color: 'warning.main', ml: 1 }}
                   />

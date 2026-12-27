@@ -38,11 +38,17 @@ pub async fn quit() {
 }
 
 async fn persist_proxy_and_tun_disabled() {
-    let latest = Config::verge().await.latest_arc();
-    let should_preserve_startup_proxy = latest.enable_auto_launch.unwrap_or(false)
-        && (latest.enable_system_proxy.unwrap_or(false) || latest.enable_tun_mode.unwrap_or(false));
+    let verge = Config::verge().await;
+    let committed = verge.data_arc();
+    let should_preserve_startup_proxy = committed.enable_auto_launch.unwrap_or(false)
+        && (committed.enable_system_proxy.unwrap_or(false) || committed.enable_tun_mode.unwrap_or(false));
 
     if should_preserve_startup_proxy {
+        // Saving applies the draft, which can still contain an interrupted TUN request.
+        verge.edit_draft(|draft| {
+            draft.enable_system_proxy = committed.enable_system_proxy;
+            draft.enable_tun_mode = committed.enable_tun_mode;
+        });
         logging!(
             info,
             Type::System,
@@ -52,7 +58,6 @@ async fn persist_proxy_and_tun_disabled() {
         return;
     }
 
-    let verge = Config::verge().await;
     verge.edit_draft(|draft| {
         draft.enable_system_proxy = Some(false);
         draft.enable_tun_mode = Some(false);
@@ -109,15 +114,24 @@ pub async fn clean_async() -> bool {
         }
 
         #[cfg(target_os = "windows")]
-        let stop_timeout = Duration::from_secs(2);
+        let stop_timeout = match *CoreManager::global().get_running_mode() {
+            // An in-flight service launch owns the watchdog until its start
+            // request returns. Include the IPC deadline and time for stop.
+            crate::core::manager::RunningMode::Service => Duration::from_secs(25),
+            _ => Duration::from_secs(2),
+        };
         #[cfg(not(target_os = "windows"))]
         let stop_timeout = Duration::from_secs(3);
 
         logging!(info, Type::System, "stop core");
         match timeout(stop_timeout, CoreManager::global().stop_core()).await {
-            Ok(_) => {
+            Ok(Ok(())) => {
                 logging!(info, Type::Window, "core stopped");
                 true
+            }
+            Ok(Err(_)) => {
+                logging!(warn, Type::Window, "warning: failed to stop core");
+                false
             }
             Err(_) => {
                 logging!(warn, Type::Window, "warning: stopping core timed out");

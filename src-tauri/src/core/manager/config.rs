@@ -106,8 +106,25 @@ impl CoreManager {
         let path = dirs::ipc_path().map_err(|_| anyhow!("Core IPC unavailable"))?;
         let socket = path.to_string_lossy();
         let _lifecycle = self.lifecycle.lock().await;
-        let choices = SavedChoices::capture().await;
-        if self.reload_config(&socket, &yaml, config).await.is_err() {
+        let exit = handle::Handle::global();
+        #[cfg(windows)]
+        if super::windows_tun::enabled(config)
+            && !Config::runtime()
+                .await
+                .data_arc()
+                .config
+                .as_ref()
+                .is_some_and(super::windows_tun::enabled)
+        {
+            self.enable_windows_tun(&socket, &yaml, config).await?;
+            return Ok((true, String::new()));
+        }
+        let choices = exit.until_exit(async { Ok(SavedChoices::capture().await) }).await?;
+        if exit
+            .until_exit(self.reload_config(&socket, &yaml, config))
+            .await
+            .is_err()
+        {
             anyhow::ensure!(!handle::Handle::global().is_exiting(), "application is exiting");
             logging!(
                 warn,
@@ -149,7 +166,9 @@ impl CoreManager {
     async fn restart_and_confirm(&self, socket: &str, config: &Mapping) -> Result<()> {
         self.restart_inner().await?;
         // A spawned process may still be booting or may have exited without applying the draft.
-        confirm_runtime(socket, config, Duration::from_secs(10)).await
+        handle::Handle::global()
+            .until_exit(confirm_runtime(socket, config, Duration::from_secs(10)))
+            .await
     }
 }
 

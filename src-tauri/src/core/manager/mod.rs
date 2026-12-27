@@ -4,6 +4,8 @@ pub(super) mod input;
 mod lifecycle;
 mod state;
 mod switch;
+#[cfg(any(windows, test))]
+mod windows_tun;
 
 use anyhow::Result;
 use arc_swap::{ArcSwap, ArcSwapOption};

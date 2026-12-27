@@ -634,10 +634,28 @@ async fn probe_service_state() -> Result<clash_verge_service_ipc::ServiceAvailab
         })
 }
 
-// Only cold-start restoration of an enabled TUN can wait for the OS to start
-// its daemon. UI/tray checks and genuinely absent services never pay this delay.
+// TUN startup and explicit enable may wait for a pending daemon. UI/tray
+// probes and genuinely absent services never pay this delay.
 pub(crate) async fn service_ready_for_tun_startup() -> bool {
     wait_for_pending_service(probe_service_state, crate::constants::timing::SERVICE_WAIT_MAX).await
+}
+
+/// Verify the live Windows service before handing it a TUN configuration.
+/// ServiceManager::refresh can install or repair a service, so do not use it here.
+#[cfg(windows)]
+pub(crate) async fn windows_tun_service_ready() -> anyhow::Result<()> {
+    if !service_ready_for_tun_startup().await {
+        bail!("虚拟网卡服务未就绪，请在设置中安装或修复服务，或以管理员身份重新启动客户端");
+    }
+    let version = match tokio::time::timeout(Duration::from_millis(750), clash_verge_service_ipc::get_version()).await {
+        Ok(Ok(reply)) if reply.code == 0 => reply.data,
+        _ => None,
+    };
+    match version.as_deref() {
+        Some(value) if value == clash_verge_service_ipc::VERSION => Ok(()),
+        Some(_) => bail!("虚拟网卡服务版本不匹配，请修复服务或以管理员身份重新启动客户端"),
+        None => bail!("无法确认虚拟网卡服务版本，请修复服务或以管理员身份重新启动客户端"),
+    }
 }
 
 async fn wait_for_pending_service<F>(mut probe: impl FnMut() -> F, budget: Duration) -> bool
