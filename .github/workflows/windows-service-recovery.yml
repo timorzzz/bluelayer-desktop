@@ -1,0 +1,43 @@
+name: Verify Windows service recovery
+on:
+  push:
+    branches: [development/desktop-1.0.7-beta.11-service]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { beta: 9, variant: x64 }
+          - { beta: 9, variant: x64_fixed_webview2 }
+          - { beta: 10, variant: x64 }
+          - { beta: 10, variant: x64_fixed_webview2 }
+    env:
+      HUSKY: '0'
+      RUSTUP_TOOLCHAIN: '1.91.0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      VERSION: 1.0.7-beta.${{ matrix.beta }}
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify historical service payloads without executing installers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          src="Bluelayer_${VERSION}_${VARIANT}-setup.exe"
+          gh release download "v$VERSION" -p "$src"
+          grep -F "  $src" "docs/SHA256SUMS-$VERSION.txt" | tr -d '\r' | sha256sum -c -
+          7z x -y -ooriginal "$src" 'resources/bluelayer-mihomo-service*.exe' 'bluelayer-mihomo*.exe'
+          sha256sum original/resources/bluelayer-mihomo-service*.exe
+          test -s original/bluelayer-mihomo.exe
+          test -s original/bluelayer-mihomo-alpha.exe
