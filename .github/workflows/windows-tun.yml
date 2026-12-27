@@ -2,8 +2,8 @@ name: Check Windows TUN with packaged cores
 on:
   workflow_dispatch:
   push:
-    branches: [development/desktop-1.0.7-beta.11]
-    paths: ['scripts/tests/windows-tun-smoke.mjs', '.github/workflows/windows-tun.yml']
+    branches: [development/desktop-1.0.7-beta.11, development/windows-tun-service-1.0.7-beta.11]
+    paths: ['scripts/tests/windows-tun-smoke.mjs', '.github/workflows/windows-tun.yml', 'crates/clash-verge-service-ipc/tests/windows_tun.rs']
 permissions:
   contents: read
 jobs:
@@ -31,3 +31,10 @@ jobs:
         env:
           BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
         run: node scripts/tests/windows-tun-smoke.mjs
+      - name: Test the bundled service in standalone mode with real Windows adapters
+        env:
+          BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          rustup toolchain install 1.91.0 --profile minimal
+          cargo +1.91.0 test --locked -p clash_verge_service_ipc --features client --test windows_tun -- --nocapture
