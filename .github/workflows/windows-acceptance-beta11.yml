@@ -24,7 +24,6 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.91.0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,6 +48,8 @@ jobs:
           cargo test --locked -p clash_verge_service_ipc --features client --test windows_tun --no-run
       - name: Install, keep data, reinstall to default, check service and TUN, opt out
         shell: pwsh
+        env:
+          BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
         run: ./packaging/beta11/reinstall.ps1 -Installer (Resolve-Path 'packages/${{ matrix.filename }}').Path
   smoke:
     name: Verify standard Windows setup and system WebView2
