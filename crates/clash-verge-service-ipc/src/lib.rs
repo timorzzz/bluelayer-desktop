@@ -1,14 +1,33 @@
 mod core;
 
-#[cfg(feature = "client")]
+#[cfg(any(feature = "client", all(windows, feature = "standalone")))]
 mod client;
+
+#[cfg(all(windows, feature = "standalone"))]
+pub mod windows_service;
+
+#[cfg(windows)]
+pub fn installed_service_dir() -> std::io::Result<std::path::PathBuf> {
+    use winreg::{
+        RegKey,
+        enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY},
+    };
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion", KEY_READ | KEY_WOW64_64KEY)?;
+    let common: std::ffi::OsString = key.get_value("CommonFilesDir")?;
+    let root = std::path::PathBuf::from(common);
+    if !root.is_absolute() {
+        return Err(std::io::Error::other("Invalid CommonFilesDir"));
+    }
+    Ok(root.join(r"Bluelayer\DesktopService"))
+}
 
 pub use core::{ClashConfig, CoreConfig, IpcCommand, WriterConfig};
 
 #[cfg(feature = "standalone")]
 pub use core::{run_ipc_server, stop_ipc_server};
 
-#[cfg(feature = "client")]
+#[cfg(any(feature = "client", all(windows, feature = "standalone")))]
 pub use client::*;
 
 #[cfg(all(unix, not(feature = "test")))]

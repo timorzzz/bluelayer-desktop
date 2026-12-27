@@ -196,59 +196,7 @@ fn main() -> Result<(), Error> {
 /// install and start the service
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    use platform_lib::{
-        service::{ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType},
-        service_manager::{ServiceManager, ServiceManagerAccess},
-    };
-    use std::env;
-    use std::ffi::{OsStr, OsString};
-
-    let manager_access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
-    let service_manager = ServiceManager::local_computer(None::<&str>, manager_access)?;
-
-    let service_access = ServiceAccess::QUERY_STATUS | ServiceAccess::START;
-    if let Ok(service) = service_manager.open_service("bluelayer_mihomo_service", service_access)
-        && let Ok(status) = service.query_status()
-    {
-        match status.current_state {
-            ServiceState::StopPending | ServiceState::Stopped | ServiceState::PausePending | ServiceState::Paused => {
-                service.start(&Vec::<&OsStr>::new())?;
-            }
-            _ => {}
-        };
-
-        return Ok(());
-    }
-
-    let service_binary_path = env::current_exe()
-        .unwrap()
-        .with_file_name("bluelayer-mihomo-service.exe");
-
-    if !service_binary_path.exists() {
-        eprintln!("bluelayer-mihomo-service.exe not found");
-        std::process::exit(2);
-    }
-
-    let service_info = ServiceInfo {
-        name: OsString::from("bluelayer_mihomo_service"),
-        display_name: OsString::from("Bluelayer Mihomo Service"),
-        service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
-        error_control: ServiceErrorControl::Normal,
-        executable_path: service_binary_path,
-        launch_arguments: vec![],
-        dependencies: vec![],
-        account_name: None, // run as System
-        account_password: None,
-    };
-
-    let start_access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
-    let service = service_manager.create_service(&service_info, start_access)?;
-
-    service.set_description("Bluelayer Mihomo Service helps to launch mihomo core")?;
-    service.start(&Vec::<&OsStr>::new())?;
-
-    Ok(())
+    clash_verge_service_ipc::windows_service::install()
 }
 
 pub fn run_command(cmd: &str, args: &[&str], debug: bool) -> Result<(), Error> {

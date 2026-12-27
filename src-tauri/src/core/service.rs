@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt as _;
@@ -43,9 +43,7 @@ fn uninstall_service() -> Result<()> {
     use runas::Command as RunasCommand;
     use std::os::windows::process::CommandExt as _;
 
-    // A previous version can still be executing from service-bin. Do not
-    // overwrite or delete that binary until the SCM has stopped the service.
-    let uninstall_path = dirs::service_path()?.with_file_name(format!("{}.exe", dirs::SERVICE_UNINSTALL_NAME));
+    let uninstall_path = windows_service_helper(dirs::SERVICE_UNINSTALL_NAME)?;
 
     if !uninstall_path.exists() {
         bail!(format!("uninstaller not found: {uninstall_path:?}"));
@@ -77,7 +75,7 @@ fn install_service() -> Result<()> {
     use runas::Command as RunasCommand;
     use std::os::windows::process::CommandExt as _;
 
-    let install_path = prepare_windows_service_binaries()?;
+    let install_path = windows_service_helper(dirs::SERVICE_INSTALL_NAME)?;
 
     if !install_path.exists() {
         bail!(format!("installer not found: {install_path:?}"));
@@ -116,43 +114,13 @@ fn install_service() -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn prepare_windows_service_binaries() -> Result<PathBuf> {
-    let source_binary = dirs::service_path()?;
-    let source_install = source_binary.with_file_name(format!("{}.exe", dirs::SERVICE_INSTALL_NAME));
-    for path in [&source_binary, &source_install] {
-        if !path.exists() {
-            bail!(format!("service binary not found: {path:?}"));
-        }
+fn windows_service_helper(name: &str) -> Result<PathBuf> {
+    // Only portable/development builds lack the machine-wide NSIS payload.
+    let file = format!("{name}.exe");
+    if cfg!(feature = "verge-dev") || dirs::PORTABLE_FLAG.get().copied().unwrap_or(false) {
+        return Ok(dirs::service_path()?.with_file_name(file));
     }
-
-    let stage_dir = dirs::app_home_dir()?.join("service-bin");
-    fs::create_dir_all(&stage_dir).with_context(|| format!("failed to create service staging dir: {stage_dir:?}"))?;
-
-    let staged_binary = stage_dir.join(
-        source_binary
-            .file_name()
-            .ok_or_else(|| anyhow!("failed to resolve service binary file name: {source_binary:?}"))?,
-    );
-    let staged_install = stage_dir.join(
-        source_install
-            .file_name()
-            .ok_or_else(|| anyhow!("failed to resolve service installer file name: {source_install:?}"))?,
-    );
-    copy_windows_service_binary(&source_binary, &staged_binary)?;
-    copy_windows_service_binary(&source_install, &staged_install)?;
-    Ok(staged_install)
-}
-
-#[cfg(target_os = "windows")]
-fn copy_windows_service_binary(source: &Path, target: &Path) -> Result<()> {
-    if target.exists() {
-        fs::remove_file(target).with_context(|| format!("failed to remove stale staged binary: {target:?}"))?;
-    }
-
-    fs::copy(source, target)
-        .with_context(|| format!("failed to stage service binary from {source:?} to {target:?}"))?;
-
-    Ok(())
+    Ok(clash_verge_service_ipc::installed_service_dir()?.join(file))
 }
 
 #[cfg(target_os = "linux")]
@@ -489,7 +457,8 @@ fn check_output_error(output: &std::process::Output) -> Option<(i32, Cow<'_, str
 fn reinstall_service() -> Result<()> {
     logging!(info, Type::Service, "reinstall service");
 
-    // 先卸载服务
+    // Windows repairs the SCM entry in place. Only an explicit removal should opt out.
+    #[cfg(not(windows))]
     if let Err(err) = uninstall_service() {
         logging!(warn, Type::Service, "failed to uninstall service: {}", err);
     }

@@ -37,6 +37,7 @@ required-features = ["client"]
 [features]
 standalone = [
     "kode-bridge",
+    "dep:sha2",
     "http",
     "tracing",
     "tracing-subscriber",
@@ -105,6 +106,9 @@ platform_lib = { package = "libc", version = "0.2", optional = true }
 nix = { version = "0.31", features = ["user"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
+kode-bridge = { version = "0.3", features = ["client"], optional = true }
+winreg = "0.56"
+sha2 = { version = "0.10", optional = true }
 platform_lib = { package = "windows-service", version = "0.8", optional = true }
 
 [dev-dependencies]

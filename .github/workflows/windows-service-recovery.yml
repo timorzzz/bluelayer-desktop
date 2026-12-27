@@ -41,3 +41,77 @@ jobs:
           sha256sum original/resources/bluelayer-mihomo-service*.exe
           test -s original/bluelayer-mihomo.exe
           test -s original/bluelayer-mihomo-alpha.exe
+      - name: Compile the service and helpers for testing only
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --locked -p clash_verge_service_ipc --features standalone --bins
+          cargo test --locked -p clash_verge_service_ipc --features standalone --lib --bin bluelayer-mihomo-service-install --bin bluelayer-mihomo-service-uninstall
+      - name: Exercise recovery, actual SCM registration and both TUN cores
+        shell: pwsh
+        env:
+          BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
+        run: ./scripts/tests/windows-service-recovery.ps1
+  desktop:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      HUSKY: '0'
+      RUSTUP_TOOLCHAIN: '1.91.0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      BLUELAYER_BUILD_TARGET: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+          cache: pnpm
+      - name: Prepare Windows source tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          pnpm install --frozen-lockfile
+          node --test scripts/tests/windows-installer-recovery.test.mjs
+          bash scripts/prepare-beta6-tests.sh
+      - uses: actions/cache/restore@v4
+        id: rust_cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/x86_64-pc-windows-msvc/debug
+          key: beta6-v1-x86_64-pc-windows-msvc-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            beta6-v1-x86_64-pc-windows-msvc-${{ env.RUSTUP_TOOLCHAIN }}-
+      - name: Refresh plugin manifests
+        if: steps.rust_cache.outputs.cache-matched-key != ''
+        run: cargo clean --locked --target "$BLUELAYER_BUILD_TARGET" -p tauri-plugin-mihomo -p tauri-plugin-clash-verge-sysinfo -p bluelayer
+      - name: Test desktop service, port persistence, memory and TUN logic
+        env:
+          BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
+        run: |
+          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="node $(cygpath -am scripts/windows-test-manifest.mjs)"
+          cargo test --locked --target "$BLUELAYER_BUILD_TARGET" -p bluelayer --no-default-features --lib -- memory core::service::startup_tests port_tests:: core::manager::windows_tun::tests
+  nsis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Preprocess the service macros without producing an installer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nsis
+          python3 scripts/tests/preprocess-windows-service.py

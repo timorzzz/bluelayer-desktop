@@ -27,8 +27,6 @@ ManifestDPIAwareness PerMonitorV2
 ${StrCase}
 ${StrLoc}
 
-!addplugindir "$%AppData%\Local\NSIS\"
-
 {{#if installer_hooks}}
 !include "{{installer_hooks}}"
 {{/if}}
@@ -535,22 +533,6 @@ FunctionEnd
 
 
 !macro CheckAllVergeProcesses
-  ; Check if bluelayer-mihomo-service.exe is running
-  !if "${INSTALLMODE}" == "currentUser"
-    nsis_tauri_utils::FindProcessCurrentUser "bluelayer-mihomo-service.exe"
-  !else
-    nsis_tauri_utils::FindProcess "bluelayer-mihomo-service.exe"
-  !endif
-  Pop $R0
-  ${If} $R0 = 0
-    DetailPrint "Kill bluelayer-mihomo-service.exe..."
-    !if "${INSTALLMODE}" == "currentUser"
-      nsis_tauri_utils::KillProcessCurrentUser "bluelayer-mihomo-service.exe"
-    !else
-      nsis_tauri_utils::KillProcess "bluelayer-mihomo-service.exe"
-    !endif
-  ${EndIf}
-
   ; Check if bluelayer-mihomo-alpha.exe is running
   !if "${INSTALLMODE}" == "currentUser"
     nsis_tauri_utils::FindProcessCurrentUser "bluelayer-mihomo-alpha.exe"
@@ -585,69 +567,152 @@ FunctionEnd
 
 !macroend
 
-!macro StartVergeService
-  ; Check if the service exists
-  SimpleSC::ExistsService "bluelayer_mihomo_service"
-  Pop $0  ; 0: service exists; other: service not exists
-  ; Service exists
-  ${If} $0 == 0
-    Push $0
-    ; Check if the service is running
-    SimpleSC::ServiceIsRunning "bluelayer_mihomo_service"
-    Pop $0 ; returns an errorcode (<>0) otherwise success (0)
-    Pop $1 ; returns 1 (service is running) - returns 0 (service is not running)
-    ${If} $0 == 0
-      Push $0
-      ${If} $1 == 0
-        DetailPrint "Restart ${PRODUCTNAME} Service..."
-        SimpleSC::StartService "bluelayer_mihomo_service" "" 30
-      ${EndIf}
-    ${ElseIf} $0 != 0
-      Push $0
-      SimpleSC::GetErrorMessage
-      Pop $0
-      MessageBox MB_OK|MB_ICONSTOP "Check Service Status Error ($0)"
+!define DESKTOP_SERVICE_DIR "$COMMONFILES64\Bluelayer\DesktopService"
+
+; Tauri maps each build-time source (@key) to [target parent, target path].
+; Keep the normal resources loop too. Never elevate a copy from the app or user directory.
+{{#each resources}}
+  !if "{{this.[1]}}" == "resources\bluelayer-mihomo-service-install.exe"
+    !define DESKTOP_SERVICE_INSTALL_SRC "{{no-escape @key}}"
+  !else if "{{this.[1]}}" == "resources\bluelayer-mihomo-service-uninstall.exe"
+    !define DESKTOP_SERVICE_UNINSTALL_SRC "{{no-escape @key}}"
+  !else if "{{this.[1]}}" == "resources\bluelayer-mihomo-service.exe"
+    !define DESKTOP_SERVICE_DAEMON_SRC "{{no-escape @key}}"
+  !endif
+{{/each}}
+!ifndef DESKTOP_SERVICE_INSTALL_SRC
+  !error "Missing Bluelayer desktop service installer"
+!endif
+!ifndef DESKTOP_SERVICE_UNINSTALL_SRC
+  !error "Missing Bluelayer desktop service uninstaller"
+!endif
+!ifndef DESKTOP_SERVICE_DAEMON_SRC
+  !error "Missing Bluelayer desktop service executable"
+!endif
+
+!macro DesktopServiceError DETAIL
+  DetailPrint "${PRODUCTNAME} Service - ${DETAIL}"
+  ${IfNot} ${Silent}
+  ${AndIf} $PassiveMode <> 1
+    MessageBox MB_OK|MB_ICONSTOP "${PRODUCTNAME} Service - ${DETAIL}$\r$\nPlease run setup again to repair the service."
+  ${EndIf}
+  SetErrorLevel 2
+  Abort
+!macroend
+
+; Reject junctions and symbolic links before writing, executing or deleting service files.
+!macro CheckDesktopServicePath ENTRY
+  System::Call 'kernel32::GetFileAttributesW(w "${ENTRY}") i.r0 ?e'
+  Pop $1
+  ${If} $0 = -1
+    ${If} $1 <> 2
+    ${AndIf} $1 <> 3
+      !insertmacro DesktopServiceError "Cannot inspect service path ($1)"
+    ${EndIf}
+  ${Else}
+    IntOp $1 $0 & 0x400
+    ${If} $1 <> 0
+      !insertmacro DesktopServiceError "Unsafe service path"
     ${EndIf}
   ${EndIf}
 !macroend
 
-!macro RemoveVergeService
-  ; Check if the service exists
-  SimpleSC::ExistsService "bluelayer_mihomo_service"
-  Pop $0  ; 0: service exists; other: service not exists
-  ; Service exists
-  ${If} $0 == 0
-    Push $0
-    ; Check if the service is running
-    SimpleSC::ServiceIsRunning "bluelayer_mihomo_service"
-    Pop $0 ; returns an errorcode (<>0) otherwise success (0)
-    Pop $1 ; returns 1 (service is running) - returns 0 (service is not running)
-    ${If} $0 == 0
-      Push $0
-      ${If} $1 == 1
-        DetailPrint "Stop ${PRODUCTNAME} Service..."
-        SimpleSC::StopService "bluelayer_mihomo_service" 1 30
-        Pop $0 ; returns an errorcode (<>0) otherwise success (0)
-        ${If} $0 == 0
-          DetailPrint "Removing ${PRODUCTNAME} Service..."
-          SimpleSC::RemoveService "bluelayer_mihomo_service"
-        ${ElseIf} $0 != 0
-          Push $0
-          SimpleSC::GetErrorMessage
-          Pop $0
-          MessageBox MB_OK|MB_ICONSTOP "${PRODUCTNAME} Service Stop Error ($0)"
-        ${EndIf}
-      ${ElseIf} $1 == 0
-        DetailPrint "Removing ${PRODUCTNAME} Service..."
-        SimpleSC::RemoveService "bluelayer_mihomo_service"
+!macro CheckDesktopServiceDirectory
+  ${If} "$COMMONFILES64" == ""
+    !insertmacro DesktopServiceError "Common Files directory unavailable"
+  ${EndIf}
+  !insertmacro CheckDesktopServicePath "$COMMONFILES64\Bluelayer"
+  !insertmacro CheckDesktopServicePath "${DESKTOP_SERVICE_DIR}"
+  !insertmacro CheckDesktopServicePath "${DESKTOP_SERVICE_DIR}\bluelayer-mihomo-service-install.exe"
+  !insertmacro CheckDesktopServicePath "${DESKTOP_SERVICE_DIR}\bluelayer-mihomo-service-uninstall.exe"
+  !insertmacro CheckDesktopServicePath "${DESKTOP_SERVICE_DIR}\bluelayer-mihomo-service.exe"
+!macroend
+
+!macro RunDesktopServiceHelper NAME ARG
+  DetailPrint "${PRODUCTNAME} Service ${ARG}"
+  ClearErrors
+  ExecWait '"${DESKTOP_SERVICE_DIR}\${NAME}" ${ARG}' $0
+  ${If} ${Errors}
+    !insertmacro DesktopServiceError "Could not launch ${NAME}"
+  ${ElseIf} $0 <> 0
+    !insertmacro DesktopServiceError "${ARG} failed ($0)"
+  ${EndIf}
+!macroend
+
+!macro PrepareDesktopService
+  !insertmacro CheckDesktopServiceDirectory
+  ClearErrors
+  SetOutPath "${DESKTOP_SERVICE_DIR}"
+  ${If} ${Errors}
+    !insertmacro DesktopServiceError "Cannot open service directory"
+  ${EndIf}
+  ; A skipped file could execute an obsolete helper. Stop the old service before replacing its image.
+  AllowSkipFiles off
+  File /a "/oname=bluelayer-mihomo-service-install.exe" "${DESKTOP_SERVICE_INSTALL_SRC}"
+  File /a "/oname=bluelayer-mihomo-service-uninstall.exe" "${DESKTOP_SERVICE_UNINSTALL_SRC}"
+  ${If} ${Errors}
+    !insertmacro DesktopServiceError "Cannot extract service helpers"
+  ${EndIf}
+  !insertmacro RunDesktopServiceHelper "bluelayer-mihomo-service-install.exe" "--prepare"
+  File /a "/oname=bluelayer-mihomo-service.exe" "${DESKTOP_SERVICE_DAEMON_SRC}"
+  AllowSkipFiles on
+  ${If} ${Errors}
+    !insertmacro DesktopServiceError "Cannot extract service executable"
+  ${EndIf}
+  SetOutPath "$INSTDIR"
+  ${If} ${Errors}
+    !insertmacro DesktopServiceError "Cannot reopen application directory"
+  ${EndIf}
+!macroend
+
+!macro RestoreDesktopService
+  !insertmacro CheckDesktopServiceDirectory
+  ClearErrors
+  SetOutPath "${DESKTOP_SERVICE_DIR}"
+  ${If} ${Errors}
+    !insertmacro DesktopServiceError "Cannot open service directory"
+  ${EndIf}
+  !insertmacro RunDesktopServiceHelper "bluelayer-mihomo-service-install.exe" "--restore"
+  SetOutPath "$INSTDIR"
+!macroend
+
+!macro UninstallDesktopService
+  !insertmacro CheckDesktopServiceDirectory
+  SetOutPath "$SYSDIR"
+  ${If} ${FileExists} "${DESKTOP_SERVICE_DIR}\bluelayer-mihomo-service-uninstall.exe"
+    ${If} $DeleteAppDataCheckboxState = 1
+    ${AndIf} $UpdateMode <> 1
+      !insertmacro RunDesktopServiceHelper "bluelayer-mihomo-service-uninstall.exe" "--purge"
+    ${Else}
+      !insertmacro RunDesktopServiceHelper "bluelayer-mihomo-service-uninstall.exe" "--preserve"
+    ${EndIf}
+  ${Else}
+    ; A damaged installation with no registered service must still be removable.
+    ${If} $DeleteAppDataCheckboxState = 1
+    ${AndIf} $UpdateMode <> 1
+      SetRegView 64
+      ClearErrors
+      WriteRegDWORD HKLM "SOFTWARE\uk.bluelayer.client\Installer" "RestoreService" 0
+      ${If} ${Errors}
+        !insertmacro DesktopServiceError "Cannot clear service restore preference"
       ${EndIf}
-    ${ElseIf} $0 != 0
-      Push $0
-      SimpleSC::GetErrorMessage
-      Pop $0
-      MessageBox MB_OK|MB_ICONSTOP "Check Service Status Error ($0)"
+    ${EndIf}
+    nsExec::Exec '"$SYSDIR\sc.exe" query bluelayer_mihomo_service'
+    Pop $0
+    ${If} $0 != "1060"
+      !insertmacro DesktopServiceError "Missing service uninstaller ($0)"
     ${EndIf}
   ${EndIf}
+  Delete "${DESKTOP_SERVICE_DIR}\bluelayer-mihomo-service.exe"
+  Delete "${DESKTOP_SERVICE_DIR}\bluelayer-mihomo-service-install.exe"
+  Delete "${DESKTOP_SERVICE_DIR}\bluelayer-mihomo-service-uninstall.exe"
+  ${If} ${FileExists} "${DESKTOP_SERVICE_DIR}\bluelayer-mihomo-service.exe"
+  ${OrIf} ${FileExists} "${DESKTOP_SERVICE_DIR}\bluelayer-mihomo-service-install.exe"
+  ${OrIf} ${FileExists} "${DESKTOP_SERVICE_DIR}\bluelayer-mihomo-service-uninstall.exe"
+    !insertmacro DesktopServiceError "Cannot remove service files"
+  ${EndIf}
+  RMDir "${DESKTOP_SERVICE_DIR}"
+  RMDir "$COMMONFILES64\Bluelayer"
 !macroend
 
 Section EarlyChecks
@@ -856,6 +921,7 @@ Section Install
   nsExec::Exec 'netsh int tcp res'
 
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro PrepareDesktopService
   !insertmacro CheckAllVergeProcesses
 
   ; Ensure startup folders exist
@@ -910,8 +976,6 @@ Section Install
   {{#each binaries}}
     File /a "/oname={{this}}" "{{no-escape @key}}"
   {{/each}}
-
-  !insertmacro StartVergeService
 
   ; Create file associations
   {{#each file_associations as |association| ~}}
@@ -970,6 +1034,9 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" "URLUpdateInfo" "${HOMEPAGE}"
     WriteRegStr SHCTX "${UNINSTKEY}" "HelpLink" "${HOMEPAGE}"
   !endif
+
+  ; A failed recovery must leave the new application removable through Windows.
+  !insertmacro RestoreDesktopService
 
   ; Create start menu shortcut
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
@@ -1033,8 +1100,8 @@ Section Uninstall
   !endif
 
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro UninstallDesktopService
   !insertmacro CheckAllVergeProcesses
-  !insertmacro RemoveVergeService
 
   ; Remove cached window state files
   DetailPrint "Removing window-state.json / .window-state.json"

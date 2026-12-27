@@ -1,4 +1,4 @@
-//! Exercise the packaged daemon on a disposable Windows host without registering a service.
+//! Exercise a standalone daemon or an already running SCM service on a disposable Windows host.
 #![cfg(all(windows, feature = "client"))]
 
 use anyhow::{Context as _, Result, ensure};
@@ -16,18 +16,32 @@ use tokio::{
 
 #[tokio::test]
 async fn packaged_daemon_runs_both_tun_cores() -> Result<()> {
-    if env::var("BLUELAYER_TUN_TEST_RUNNER").as_deref() != Ok("github-hosted") {
+    if env::var("BLUELAYER_TUN_TEST_RUNNER").as_deref() != Ok("github-hosted")
+        || env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+    {
         return Ok(());
     }
-    ensure!(probe_availability().await? == ServiceAvailability::NotInstalled);
-    let original = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../original")
-        .canonicalize()?;
-    let daemon = original.join("resources/bluelayer-mihomo-service.exe");
-    ensure!(daemon.is_file(), "Missing packaged service");
+    let (original, daemon) = if let Some(path) = env::var_os("BLUELAYER_INSTALLED_ROOT") {
+        let path = Path::new(&path);
+        ensure!(path.is_absolute(), "BLUELAYER_INSTALLED_ROOT must be absolute");
+        for file in ["bluelayer-mihomo.exe", "bluelayer-mihomo-alpha.exe"] {
+            ensure!(path.join(file).is_file(), "Missing packaged core: {file}");
+        }
+        (path.to_path_buf(), None)
+    } else {
+        ensure!(probe_availability().await? == ServiceAvailability::NotInstalled);
+        let original = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../original")
+            .canonicalize()?;
+        let daemon = original.join("resources/bluelayer-mihomo-service.exe");
+        ensure!(daemon.is_file(), "Missing packaged service");
+        (original, Some(daemon))
+    };
     let root = env::temp_dir().join(format!("bl-service-tun-{}", std::process::id()));
     fs::create_dir(&root)?;
-    let mut child = Command::new(daemon).current_dir(&root).kill_on_drop(true).spawn()?;
+    let child = daemon
+        .map(|path| Command::new(path).current_dir(&root).kill_on_drop(true).spawn())
+        .transpose()?;
     let result = async {
         set_config(Some(IpcConfig {
             default_timeout: Duration::from_millis(150),
@@ -42,6 +56,19 @@ async fn packaged_daemon_runs_both_tun_cores() -> Result<()> {
         })
         .await
         .context("Service did not become ready")?;
+        if child.is_none() {
+            use platform_lib::{
+                service::{ServiceAccess, ServiceState},
+                service_manager::{ServiceManager, ServiceManagerAccess},
+            };
+            let scm = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+            let service = scm.open_service("bluelayer_mihomo_service", ServiceAccess::QUERY_STATUS)?;
+            ensure!(
+                service.query_status()?.current_state == ServiceState::Running,
+                "SCM service is not running"
+            );
+            println!("SCM service running, IPC ready");
+        }
         let version = timeout(Duration::from_millis(750), get_version()).await??;
         ensure!(
             version.code == 0 && version.data.as_deref() == Some(VERSION),
@@ -67,7 +94,9 @@ async fn packaged_daemon_runs_both_tun_cores() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    child.kill().await?;
+    if let Some(mut child) = child {
+        child.kill().await?;
+    }
     let _ = fs::remove_dir_all(root);
     result
 }

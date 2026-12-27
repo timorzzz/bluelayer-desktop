@@ -62,37 +62,7 @@ fn main() -> Result<(), Error> {
 /// stop and uninstall the service
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    use platform_lib::{
-        service::{ServiceAccess, ServiceState},
-        service_manager::{ServiceManager, ServiceManagerAccess},
-    };
-    use std::{thread, time::Duration};
-
-    let manager_access = ServiceManagerAccess::CONNECT;
-    let service_manager = ServiceManager::local_computer(None::<&str>, manager_access)?;
-
-    let service_access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE;
-    let service = service_manager.open_service("bluelayer_mihomo_service", service_access)?;
-
-    let service_status = service.query_status()?;
-    if service_status.current_state != ServiceState::Stopped {
-        if let Err(err) = service.stop() {
-            eprintln!("{err}");
-        }
-        // Do not race the next installer while the old service image is locked.
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while service.query_status()?.current_state != ServiceState::Stopped {
-            anyhow::ensure!(
-                std::time::Instant::now() < deadline,
-                "Timed out stopping Bluelayer service"
-            );
-            thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    service.delete()?;
-    println!("Service uninstalled successfully. Resource cleanup warnings can be ignored.");
-    Ok(())
+    clash_verge_service_ipc::windows_service::uninstall()
 }
 
 pub fn run_command(cmd: &str, args: &[&str], debug: bool) -> Result<(), Error> {
