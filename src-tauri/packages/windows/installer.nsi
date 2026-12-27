@@ -630,11 +630,10 @@ FunctionEnd
 
 !macro RunDesktopServiceHelper NAME ARG
   DetailPrint "${PRODUCTNAME} Service ${ARG}"
-  ClearErrors
-  ExecWait '"${DESKTOP_SERVICE_DIR}\${NAME}" ${ARG}' $0
-  ${If} ${Errors}
-    !insertmacro DesktopServiceError "Could not launch ${NAME}"
-  ${ElseIf} $0 <> 0
+  ; Hide console helpers. Timeout, launch failure and a nonzero exit must all fail the step.
+  nsExec::Exec /TIMEOUT=65000 '"${DESKTOP_SERVICE_DIR}\${NAME}" ${ARG}'
+  Pop $0
+  ${If} $0 != "0"
     !insertmacro DesktopServiceError "${ARG} failed ($0)"
   ${EndIf}
 !macroend

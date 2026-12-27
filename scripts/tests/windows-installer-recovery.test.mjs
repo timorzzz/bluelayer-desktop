@@ -47,11 +47,9 @@ test("service helpers run synchronously from the protected directory and fail cl
 	const run = block("!macro RunDesktopServiceHelper NAME ARG");
 	ordered(
 		run,
-		/^ClearErrors$/m,
-		/^ExecWait '"\$\{DESKTOP_SERVICE_DIR\}\\\$\{NAME\}" \$\{ARG\}' \$0$/m,
-		/^\$\{If\} \$\{Errors\}$/m,
-		/^!insertmacro DesktopServiceError\b/m,
-		/^\$\{ElseIf\} \$0 (?:<>|!=) 0$/m,
+		/^nsExec::Exec \/TIMEOUT=\d+ '"\$\{DESKTOP_SERVICE_DIR\}\\\$\{NAME\}" \$\{ARG\}'$/m,
+		/^Pop \$0$/m,
+		/^\$\{If\} \$0 != "0"$/m,
 		/^!insertmacro DesktopServiceError\b/m,
 	);
 	ordered(

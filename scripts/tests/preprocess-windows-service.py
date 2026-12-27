@@ -38,5 +38,5 @@ for fixed in (False, True):
         check=True,
     )
     for flag in ("--prepare", "--restore", "--purge", "--preserve"):
-        assert any(flag in line and "ExecWait" in line for line in result.stdout.splitlines()), flag
+        assert any(flag in line and "nsExec::Exec" in line for line in result.stdout.splitlines()), flag
     print("PASS NSIS preprocessing", "fixed WebView2" if fixed else "standard")

@@ -1,6 +1,6 @@
 mod core;
 
-#[cfg(any(feature = "client", all(windows, feature = "standalone")))]
+#[cfg(feature = "client")]
 mod client;
 
 #[cfg(all(windows, feature = "standalone"))]
@@ -27,7 +27,7 @@ pub use core::{ClashConfig, CoreConfig, IpcCommand, WriterConfig};
 #[cfg(feature = "standalone")]
 pub use core::{run_ipc_server, stop_ipc_server};
 
-#[cfg(any(feature = "client", all(windows, feature = "standalone")))]
+#[cfg(feature = "client")]
 pub use client::*;
 
 #[cfg(all(unix, not(feature = "test")))]

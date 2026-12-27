@@ -1,6 +1,8 @@
 //! Windows installer and Settings share one SCM lifecycle. Only an explicitly
 //! selected service is restored. Preferences survive removal of the app directory.
+use crate::{IPC_AUTH_EXPECT, IPC_PATH, IpcCommand, core::structure::Response};
 use anyhow::{Context as _, Result, bail, ensure};
+use kode_bridge::IpcHttpClient;
 use platform_lib::{
     service::{Service, ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType},
     service_manager::{ServiceManager, ServiceManagerAccess},
@@ -155,11 +157,19 @@ fn verify(service: &Service, path: &Path) -> Result<()> {
     );
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
+        let client = IpcHttpClient::new(Path::new(IPC_PATH))?;
         tokio::time::timeout(TIMEOUT, async {
             loop {
                 match service.query_status()?.current_state {
                     ServiceState::Running => {
-                        if let Ok(version) = crate::client::get_version().await {
+                        let request = client
+                            .get(IpcCommand::GetVersion.as_ref())
+                            .header("X-IPC-Magic", IPC_AUTH_EXPECT)
+                            .timeout(Duration::from_secs(1))
+                            .send()
+                            .await;
+                        if let Ok(response) = request {
+                            let version = response.json::<Response<String>>()?;
                             ensure!(
                                 version.code == 0 && version.data.as_deref() == Some(crate::VERSION),
                                 "Bluelayer service IPC version mismatch"
