@@ -20,6 +20,7 @@ function compile(fileName) {
 }
 const hook = compile('hooks/use-home-routes.ts')
 const home = compile('pages/home.tsx')
+const commands = compile('services/cmds.ts')
 
 const selector = (name, ...all) => ({ type: 'Selector', name, all })
 const previous = { groups: [selector('旧分组', '旧线路')] }
@@ -183,4 +184,29 @@ test('direct mode and empty snapshots do not invoke a test or report a successfu
     assert.deepEqual(calls, [])
     assert.deepEqual(notices, [['info', '线路已更新，当前没有可测试的线路']])
   }
+})
+
+test('inline routes are measured by provider, ambiguous names stay selectable without borrowing a delay', async () => {
+  const reply = {
+    proxies: { proxies: {
+      '国外流量': selector('国外流量', 'B', 'C', 'D'),
+      B: { name: 'B', type: 'Shadowsocks' },
+    } },
+    providers: { providers: {
+      alpha: { vehicleType: 'Inline', proxies: [{ name: 'C' }, { name: 'D' }, { name: 'B' }] },
+      beta: { vehicleType: 'File', proxies: [{ name: 'B' }, { name: 'C' }] },
+    } },
+  }
+  const exports = {}
+  runInNewContext(commands, {
+    exports,
+    require: () => ({ invoke: async (_, { kind }) => reply[kind] }),
+  })
+  const proxies = await exports.calcuProxies()
+  assert.deepEqual(Array.from(proxies.ambiguousProviderNames), ['C'])
+  const { routes, calls } = render({ proxies })
+  assert.deepEqual(Array.from(routes.routeOptions, item => [item.name, item.delay]), [['B', -1], ['C', -1], ['D', -1]])
+  await routes.checkRouteDelays()
+  assert.deepEqual(calls[0].names, ['B', 'D'])
+  assert.deepEqual(calls[0].providers, [['D', 'alpha']])
 })

@@ -29,6 +29,7 @@ type GroupSnapshot = {
 }
 
 type ProxySnapshot = {
+  ambiguousProviderNames?: string[]
   groups?: GroupSnapshot[]
   global?: GroupSnapshot
   records?: Record<string, any>
@@ -71,6 +72,7 @@ function resolveRoutes(
   manual: ManualGroup,
 ) {
   const records = proxies?.records ?? {}
+  const ambiguous = new Set(proxies?.ambiguousProviderNames)
   const normalizeGroup = (group: GroupSnapshot, fallbackName?: string) => {
     const all = new Set<string>()
     const providers = new Map<string, string>()
@@ -82,7 +84,7 @@ function resolveRoutes(
       const member = typeof item === 'string' ? null : item
       if (isBuiltInProxy(name, records[name]?.type ?? member?.type)) continue
       names.add(name)
-      if (!records[name] && member?.provider) providers.set(name, member.provider)
+      if (!records[name] && !ambiguous.has(name) && member?.provider) providers.set(name, member.provider)
     }
     return {
       name: normalizePolicyName(group.name || fallbackName),
@@ -132,8 +134,9 @@ function resolveRoutes(
   const names = selected?.names ?? []
   const providers = selected?.providers ?? new Map<string, string>()
   // Exclude the currently connected node and delay history from the identity.
-  const key = JSON.stringify([scope, mode, group, names, [...providers]])
-  return { scope, groups, records, selection: { group, proxy }, names, providers, key }
+  const testNames = names.filter(name => !ambiguous.has(name))
+  const key = JSON.stringify([scope, mode, group, testNames, [...providers]])
+  return { scope, groups, records, selection: { group, proxy }, names, testNames, ambiguous, providers, key }
 }
 
 type TestOptions = { timeout?: number; refresh?: () => Promise<unknown> }
@@ -192,7 +195,7 @@ export const useHomeRoutes = () => {
       return {
         name,
         record,
-        delay: scope ? routeLatency.getDelay(name, scope, group) : -1,
+        delay: scope && !snapshot.ambiguous.has(name) ? routeLatency.getDelay(name, scope, group) : -1,
         source: 'runtime',
         groupName: group,
         type: normalizePolicyName(record?.type) || undefined,
@@ -281,7 +284,7 @@ export const useHomeRoutes = () => {
           nextScope, manualSelection,
         )
       }
-      const { names, providers, scope: testScope, selection } = target
+      const { testNames: names, providers, scope: testScope, selection } = target
       if (!testScope || !selection.group || !names.length) {
         return { testedCount: 0, successCount: 0 }
       }

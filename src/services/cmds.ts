@@ -244,6 +244,7 @@ export async function syncTrayProxySelection() {
 }
 
 export async function calcuProxies(): Promise<{
+	ambiguousProviderNames: string[];
 	global: IProxyGroupItem;
 	direct: IProxyItem;
 	groups: IProxyGroupItem[];
@@ -258,12 +259,16 @@ export async function calcuProxies(): Promise<{
 	const proxyRecord = proxyResponse.proxies;
 	const providerRecord = providerResponse;
 
-	// provider name map
-	const providerMap = Object.fromEntries(
-		Object.entries(providerRecord).flatMap(([provider, item]) =>
-			(item?.proxies ?? []).map((p) => [p.name, { ...p, provider }]),
-		),
+	// Groups list names only. Preserve the existing display metadata, but
+	// never guess a probe path from the sort order of unrelated providers.
+	const entries = Object.entries(providerRecord).flatMap(([provider, item]) =>
+		(item?.proxies ?? []).map((p) => [p.name, { ...p, provider }] as const),
 	);
+	const providerMap = Object.fromEntries(entries);
+	const ambiguous = new Set<string>();
+	for (const [name, member] of entries) {
+		if (!proxyRecord[name] && member.provider !== providerMap[name].provider) ambiguous.add(name);
+	}
 
 	// compatible with proxy-providers
 	const generateItem = (name: string) => {
@@ -329,6 +334,7 @@ export async function calcuProxies(): Promise<{
 	};
 
 	return {
+		ambiguousProviderNames: [...ambiguous],
 		global: _global as IProxyGroupItem,
 		direct: direct as IProxyItem,
 		groups,
