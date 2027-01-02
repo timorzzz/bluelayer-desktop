@@ -195,7 +195,7 @@ mod app_init {
             cmd::reinstall_service,
             cmd::repair_service,
             cmd::is_service_available,
-            cmd::windows_service_registered,
+            cmd::service_registered,
             cmd::get_clash_info,
             cmd::patch_clash_config,
             cmd::patch_clash_mode,

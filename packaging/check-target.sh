@@ -2,7 +2,7 @@
 set -euo pipefail
 target="${1:?Rust package target required}"
 node scripts/tests/platform-service-check.mjs "$target"
-cargo test --locked -p clash_verge_service_ipc --features standalone --lib --bin bluelayer-mihomo-service-install --target "$target"
+cargo test --locked -p clash_verge_service_ipc --features standalone --lib --bin bluelayer-mihomo-service-install --target "$target" --bin bluelayer-mihomo-service-uninstall
 case "$target" in
   x86_64-pc-windows-msvc)
     # Limit this runner to the app library and its two real routing test runs.

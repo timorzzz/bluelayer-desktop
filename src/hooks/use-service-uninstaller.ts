@@ -1,40 +1,34 @@
 import { useQuery } from '@tanstack/react-query'
 import { useCallback } from 'react'
 
+import { useAppData } from '@/providers/app-data-context'
 import {
+  getRunningMode,
   restartCore,
+  serviceRegistered,
   stopCore,
   uninstallService,
-  windowsServiceRegistered,
 } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
 
 import { useSystemState } from './use-system-state'
 
-const executeWithErrorHandling = async (
-  operation: () => Promise<void>,
-  loadingKey: string,
-  successKey?: string,
-) => {
-  try {
-    showNotice.info(loadingKey)
-    await operation()
-    if (successKey) {
-      showNotice.success(successKey)
-    }
-  } catch (err) {
-    showNotice.error(err)
-    throw err
-  }
+async function restoreCore() {
+  showNotice.info('settings.statuses.clash.restarting')
+  await restartCore()
 }
 
-export const useServiceUninstaller = (windowsTunRow: boolean) => {
-  const { mutateSystemState, isServiceOk, isServiceMode } = useSystemState()
+const errorText = (error: unknown) =>
+  error instanceof Error ? error.message : String(error)
+
+export const useServiceUninstaller = (isTunMode: boolean, windows: boolean) => {
+  const { isServiceOk, isServiceMode } = useSystemState()
+  const { refreshClashConfig } = useAppData()
   const registration = useQuery({
-    // The pipe may appear after the first SCM lookup during an upgrade.
-    queryKey: ['windowsServiceRegistered', isServiceOk, isServiceMode],
-    queryFn: windowsServiceRegistered,
-    enabled: windowsTunRow,
+    // Registration survives a stopped daemon. Recheck when its IPC or owner changes.
+    queryKey: ['serviceRegistered', isServiceOk, isServiceMode],
+    queryFn: serviceRegistered,
+    enabled: isTunMode,
     refetchOnMount: 'always',
     refetchOnWindowFocus: 'always',
     staleTime: 0,
@@ -42,34 +36,48 @@ export const useServiceUninstaller = (windowsTunRow: boolean) => {
     retry: false,
   })
 
-  const uninstallServiceAndRestartCore = useCallback(async () => {
-    if (windowsTunRow) {
-      // The native command owns the service-to-sidecar handover on Windows.
+  const uninstallServiceAndRestartCore = useCallback(async (
+    disableTun?: () => Promise<void>,
+  ) => {
+    // Windows owns the handover in Rust. On Unix, check the current owner
+    // instead of interrupting an independent sidecar based on a cached mode.
+    const managed = !windows && (await getRunningMode()) === 'Service'
+    if (windows || managed) await disableTun?.()
+    if (managed) {
+      const runtime = await refreshClashConfig()
+      const tun = runtime.data?.tun
+      // A valid snapshot can omit TUN when it has never been configured.
+      // After an explicit disable, only an observed false acknowledges it.
+      const unconfigured =
+        tun == null ||
+        (typeof tun === 'object' && !Array.isArray(tun) && tun.enable === undefined)
+      const off = tun?.enable === false || (!disableTun && unconfigured)
+      if (runtime.isError || !runtime.data || !off) {
+        throw new Error('内核未确认虚拟网卡已关闭，已取消卸载。')
+      }
+      showNotice.info('settings.statuses.clash.stopping')
+      await stopCore()
+    }
+
+    try {
       showNotice.info('settings.statuses.clashService.uninstalling')
       await uninstallService()
-      showNotice.success('settings.feedback.notifications.clashService.uninstallSuccess')
-      return
+    } catch (error) {
+      // Restore only a core that acknowledged our stop. Report a failed
+      // recovery alongside the original failure, once, at the call site.
+      if (managed) {
+        try {
+          await restoreCore()
+        } catch (recovery) {
+          throw new Error([errorText(error), errorText(recovery)].join('\n'))
+        }
+      }
+      throw error
     }
-    try {
-      await executeWithErrorHandling(
-        () => stopCore(),
-        'settings.statuses.clash.stopping',
-      )
-      await executeWithErrorHandling(
-        () => uninstallService(),
-        'settings.statuses.clashService.uninstalling',
-        'settings.feedback.notifications.clashService.uninstallSuccess',
-      )
-    } catch (ignore) {
-    } finally {
-      await executeWithErrorHandling(
-        () => restartCore(),
-        'settings.statuses.clash.restarting',
-        'settings.feedback.notifications.clash.restartSuccess',
-      )
-      await mutateSystemState()
-    }
-  }, [mutateSystemState, windowsTunRow])
+
+    if (managed) await restoreCore()
+    showNotice.success('settings.feedback.notifications.clashService.uninstallSuccess')
+  }, [windows, refreshClashConfig])
 
   return {
     uninstallServiceAndRestartCore,

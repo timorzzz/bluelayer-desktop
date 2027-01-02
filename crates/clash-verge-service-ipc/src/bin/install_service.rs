@@ -37,6 +37,9 @@ fn resolve_service_group_name() -> String {
         return group.name;
     }
 
+    if Uid::effective().is_root() {
+        return "root".to_owned();
+    }
     panic!("Please use sudo or pkexec to install service.");
 }
 
@@ -156,30 +159,23 @@ fn main() -> Result<(), Error> {
         return Err(anyhow::anyhow!("bluelayer-mihomo-service binary not found"));
     }
 
-    // Check service status
-    let status_output = std::process::Command::new("systemctl")
-        .args(["status", &format!("{}.service", SERVICE_NAME), "--no-pager"])
-        .output()
-        .map_err(|e| anyhow::anyhow!("Failed to check service status: {}", e))?;
-
-    match status_output.status.code() {
-        Some(0) => return Ok(()), // Service is running
-        Some(1) | Some(2) | Some(3) => {
-            run_command("systemctl", &["start", &format!("{}.service", SERVICE_NAME)], debug)?;
-            return Ok(());
-        }
-        Some(4) => {} // Service not found, continue with installation
-        _ => return Err(anyhow::anyhow!("Unexpected systemctl status code")),
+    // A previously staged service can point to an obsolete application
+    // directory. An explicit install also repairs a stopped unit.
+    let unit_file = Path::new("/etc/systemd/system/bluelayer-mihomo-service.service");
+    if let Ok(meta) = unit_file.symlink_metadata() {
+        anyhow::ensure!(meta.is_file(), "Expected a regular Bluelayer systemd unit");
     }
-
-    // Create and write unit file
-    let unit_file = format!("/etc/systemd/system/{}.service", SERVICE_NAME);
-    let unit_file = Path::new(&unit_file);
+    let group = resolve_service_group_name();
+    let exec_start = service_binary_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Invalid service path"))?;
+    anyhow::ensure!(!exec_start.contains(['\n', '\r', '"', '\\']), "Invalid service path");
+    let exec_start = format!("\"{}\"", exec_start.replace('%', "%%").replace('$', "$$"));
 
     let unit_file_content = format!(
         include_str!("../../resources/systemd_service_unit.tmpl"),
-        exec_start = service_binary_path.to_str().unwrap(),
-        group = resolve_service_group_name()
+        exec_start = exec_start,
+        group = group
     );
 
     File::create(unit_file)
@@ -187,8 +183,8 @@ fn main() -> Result<(), Error> {
         .map_err(|e| anyhow::anyhow!("Failed to write unit file: {}", e))?;
 
     // Reload and start service
-    let _ = run_command("systemctl", &["daemon-reload"], debug);
-    let _ = run_command("systemctl", &["enable", SERVICE_NAME, "--now"], debug);
+    run_command("/usr/bin/systemctl", &["daemon-reload"], debug)?;
+    run_command("/usr/bin/systemctl", &["enable", SERVICE_NAME, "--now"], debug)?;
 
     Ok(())
 }

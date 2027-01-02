@@ -127,102 +127,35 @@ fn windows_service_helper(name: &str) -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_service_command(path: &Path) -> StdCommand {
+    // Pass a single executable path, including spaces, directly to the selected
+    // elevator. A denied or cancelled authentication must not prompt a second time.
+    if linux_running_as_root() {
+        return StdCommand::new(path);
+    }
+    let mut command = StdCommand::new(crate::utils::help::linux_elevator());
+    command.arg(path);
+    command
+}
+
+#[cfg(target_os = "linux")]
 fn uninstall_service() -> Result<()> {
     logging!(info, Type::Service, "uninstall service");
-
     let staged = prepare_linux_service_binaries()?;
-    let uninstall_path = staged.uninstall_path;
-
-    if !uninstall_path.exists() {
-        bail!(format!("uninstaller not found: {uninstall_path:?}"));
-    }
-
-    let uninstall_shell: String = uninstall_path.to_string_lossy().replace(" ", "\\ ");
-
-    let elevator = crate::utils::help::linux_elevator();
-    let status = if linux_running_as_root() {
-        StdCommand::new(&uninstall_path).status()?
-    } else {
-        let result = StdCommand::new(&elevator)
-            .arg("sh")
-            .arg("-c")
-            .arg(&uninstall_shell)
-            .status()?;
-
-        // 如果 pkexec 执行失败，回退到 sudo
-        if !result.success() && elevator.contains("pkexec") {
-            logging!(
-                warn,
-                Type::Service,
-                "pkexec failed with code {}, falling back to sudo",
-                result.code().unwrap_or(-1)
-            );
-            StdCommand::new("sudo")
-                .arg("sh")
-                .arg("-c")
-                .arg(&uninstall_shell)
-                .status()?
-        } else {
-            result
-        }
-    };
-    logging!(
-        info,
-        Type::Service,
-        "uninstall status code:{}",
+    let status = linux_service_command(&staged.uninstall_path).status()?;
+    anyhow::ensure!(
+        status.success(),
+        "failed to uninstall service with status {}",
         status.code().unwrap_or(-1)
     );
-
-    if !status.success() {
-        bail!(
-            "failed to uninstall service with status {}",
-            status.code().unwrap_or(-1)
-        );
-    }
-
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn install_service() -> Result<()> {
     logging!(info, Type::Service, "install service");
-
     let staged = prepare_linux_service_binaries()?;
-    let install_path = staged.install_path;
-
-    if !install_path.exists() {
-        bail!(format!("installer not found: {install_path:?}"));
-    }
-
-    let install_shell: String = install_path.to_string_lossy().replace(" ", "\\ ");
-
-    let elevator = crate::utils::help::linux_elevator();
-    let output = if linux_running_as_root() {
-        StdCommand::new(&install_path).output()?
-    } else {
-        let result = StdCommand::new(&elevator)
-            .arg("sh")
-            .arg("-c")
-            .arg(&install_shell)
-            .output()?;
-
-        // 如果 pkexec 执行失败，回退到 sudo
-        if !result.status.success() && elevator.contains("pkexec") {
-            logging!(
-                warn,
-                Type::Service,
-                "pkexec failed with code {}, falling back to sudo",
-                result.status.code().unwrap_or(-1)
-            );
-            StdCommand::new("sudo")
-                .arg("sh")
-                .arg("-c")
-                .arg(&install_shell)
-                .output()?
-        } else {
-            result
-        }
-    };
+    let output = linux_service_command(&staged.install_path).output()?;
 
     if let Some((code, err)) = check_output_error(&output) {
         let err = super::service_diagnostics::sanitize(&err);
@@ -270,6 +203,14 @@ fn prepare_linux_service_binaries() -> Result<LinuxServiceBinaries> {
         }
     }
 
+    // Use the package-managed executables in a DEB install. Portable builds
+    // still need a persistent copy after their mount disappears.
+    if current_dir == Path::new("/usr/bin") {
+        return Ok(LinuxServiceBinaries {
+            install_path: source_install,
+            uninstall_path: source_uninstall,
+        });
+    }
     let stage_dir = dirs::app_home_dir()?.join("service-bin");
     fs::create_dir_all(&stage_dir).with_context(|| format!("failed to create service staging dir: {stage_dir:?}"))?;
 
@@ -812,10 +753,7 @@ impl ServiceManager {
             }
             ServiceStatus::UninstallRequired => {
                 logging!(info, Type::Service, "服务需要卸载，执行卸载流程");
-                #[cfg(windows)]
                 tokio::task::spawn_blocking(uninstall_service).await??;
-                #[cfg(not(windows))]
-                uninstall_service()?;
                 self.0 = ServiceStatus::Unavailable("Service Uninstalled".into());
             }
             ServiceStatus::Unavailable(reason) => {

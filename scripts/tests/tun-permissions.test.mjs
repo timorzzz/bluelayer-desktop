@@ -27,7 +27,8 @@ const settings = compile("components/shared/proxy-control-switches.tsx");
 async function toggle(page, {
 	enabled = false, admin = false, ready = false, serviceMode = false, platform = "windows",
 	remove = false, install = false, registered, freshRegistration = registered, probeFailure = false,
-	confirm = true, failure, refusal,
+	confirm = true, failure, refusal, installFailure, stopFailure, restartFailure,
+	liveMode = serviceMode ? "Service" : "Sidecar", snapshot,
 } = {}) {
 	const calls = [];
 	const notices = [];
@@ -92,19 +93,27 @@ async function toggle(page, {
 				},
 			}),
 		},
-		"@/providers/app-data-context": { useAppData: () => ({ clashConfig: runtime, refreshClashConfig: async () => ({ data: runtime }) }) },
+		"@/providers/app-data-context": { useAppData: () => ({ clashConfig: runtime, refreshClashConfig: async () => snapshot ?? { data: runtime } }) },
 		"@/services/api": {}, "@/services/cmds": {
-			windowsServiceRegistered: async () => {
+			getRunningMode: async () => { calls.push("owner"); return liveMode; },
+			serviceRegistered: async () => {
 				calls.push("rescan");
-				if (probeFailure) throw new Error("SCM unavailable");
+				if (probeFailure) throw new Error("Service registration unavailable");
 				return freshRegistration;
 			},
 			installService: async () => {
 				calls.push("install");
+				if (installFailure) throw installFailure;
 				freshRegistration = true;
 			},
-			stopCore: async () => { calls.push("stop"); },
-			restartCore: async () => { calls.push("restart"); },
+			stopCore: async () => {
+				calls.push("stop");
+				if (stopFailure) throw stopFailure;
+			},
+			restartCore: async () => {
+				calls.push("restart");
+				if (restartFailure) throw restartFailure;
+			},
 			uninstallService: async () => {
 				calls.push("uninstall");
 				if (refusal) throw refusal;
@@ -230,19 +239,32 @@ test("Windows IPC or service launch overrides stale negative registration only a
 	}
 });
 
-test("Windows revalidates registration on focus and when IPC or the running mode changes", async () => {
-	const query = async (state) => (await toggle(settings, { remove: true, confirm: false, ...state })).registrationQuery;
-	const missing = await query({});
-	assert.equal(missing.enabled, true);
-	assert.equal(missing.refetchOnWindowFocus, "always");
-	assert.notDeepEqual((await query({ ready: true })).queryKey, missing.queryKey);
-	assert.notDeepEqual((await query({ serviceMode: true })).queryKey, missing.queryKey);
+test("Desktop settings revalidate service registration on focus and when IPC or the running mode changes", async () => {
+	for (const platform of ["windows", "linux", "macos"]) {
+		const query = async (state) => (await toggle(settings, { platform, remove: true, confirm: false, ...state })).registrationQuery;
+		const missing = await query({});
+		assert.equal(missing.enabled, true);
+		assert.equal(missing.refetchOnWindowFocus, "always");
+		assert.equal(missing.queryKey[0], "serviceRegistered");
+		assert.notDeepEqual((await query({ ready: true })).queryKey, missing.queryKey);
+		assert.notDeepEqual((await query({ serviceMode: true })).queryKey, missing.queryKey);
+	}
 });
 
-test("Windows TUN changes and failures invalidate both service availability and registration", async () => {
-	for (const state of [{}, { enabled: true }, { failure: "模拟服务拒绝" }]) {
-		const { invalidated } = await toggle(settings, { admin: true, ...state });
-		assert.deepEqual(invalidated, [["getSystemProxy"], ["getAutotemProxy"], ["getSystemState"], ["windowsServiceRegistered"]]);
+test("Desktop TUN changes and failures invalidate service availability and registration", async () => {
+	for (const platform of ["windows", "linux", "macos"]) {
+		for (const state of [{}, { enabled: true }, { failure: "模拟服务拒绝" }]) {
+			const { invalidated } = await toggle(settings, { platform, admin: true, ...state });
+			assert.deepEqual(invalidated, [["getSystemProxy"], ["getAutotemProxy"], ["getSystemState"], ["serviceRegistered"]]);
+		}
+	}
+});
+
+test("Desktop settings report an installation error only once and refresh both states", async () => {
+	for (const platform of ["windows", "linux", "macos"]) {
+		const result = await toggle(settings, { platform, install: true, registered: false, installFailure: "安装失败" });
+		assert.deepEqual(result.calls, ["install", "refresh", "rescan"]);
+		assert.equal(result.notices.filter(text => text === "安装失败").length, 1);
 	}
 });
 
@@ -262,19 +284,81 @@ test("Windows aborts on disable failure and never reports a refused uninstall as
 });
 
 for (const platform of ["linux", "macos"]) {
-	test(platform + " retains its existing service visibility and stop/remove/restart sequence", async () => {
-		assert.equal((await toggle(settings, { remove: true, platform })).trash, undefined);
-		const { calls, registrationQuery } = await toggle(settings, { remove: true, platform, ready: true });
-		assert.equal(registrationQuery.enabled, false);
-		assert.deepEqual(calls.slice(0, 3), ["stop", "uninstall", "restart"]);
-		assert.ok(!calls.includes("rescan"));
+	const remove = (options = {}) => toggle(settings, { platform, remove: true, registered: true, ...options });
+
+	test(platform + " exposes a stopped service for removal without granting TUN privileges", async () => {
+		const { calls, trash, disabled } = await remove();
+		assert.equal(disabled, true);
+		assert.equal(trash["aria-disabled"], false);
+		assert.deepEqual(calls, ["rescan", "owner", "uninstall", "refresh", "rescan"]);
 	});
 
-	test(platform + " keeps admin TUN independent of Windows service installation and cache invalidation", async () => {
-		const { calls, wrench, trash, invalidated } = await toggle(settings, { platform, admin: true, registered: false });
-		assert.equal(wrench, undefined);
-		assert.equal(trash, undefined);
-		assert.deepEqual(calls, [{ enable_tun_mode: true, enable_system_proxy: false }]);
-		assert.deepEqual(invalidated, [["getSystemProxy"], ["getAutotemProxy"]]);
+	test(platform + " shows the install action for administrators with no registered service", async () => {
+		const result = await remove({ registered: false, admin: true });
+		assert.equal(result.trash, undefined);
+		assert.equal(result.wrench.disabled, false);
+		assert.equal(typeof result.wrench.onClick, "function");
+		assert.deepEqual(result.calls, []);
+	});
+
+	test(platform + " preserves active TUN on a failed registration check or a disappeared service", async () => {
+		for (const probe of [{ freshRegistration: false }, { probeFailure: true }]) {
+			const result = await remove({ enabled: true, serviceMode: true, ...probe });
+			assert.deepEqual(result.calls, ["rescan", "refresh", "rescan"]);
+			assert.equal(result.notices.length, 1);
+			assert.ok(!result.notices[0].endsWith("Success"));
+		}
+	});
+
+	test(platform + " uses fresh registration and live ownership when cached service information is stale", async () => {
+		for (const cached of [{ ready: true }, { serviceMode: true }]) {
+			const result = await remove({
+				...cached, admin: true, enabled: true, registered: false, freshRegistration: true, liveMode: "Sidecar",
+			});
+			assert.equal(result.trash["aria-disabled"], false);
+			assert.equal(result.wrench, undefined);
+			assert.deepEqual(result.calls, ["rescan", "owner", "uninstall", "refresh", "rescan"]);
+		}
+	});
+
+	test(platform + " closes TUN and confirms the service-owned core was stopped before removal", async () => {
+		const result = await remove({ enabled: true, ready: true, liveMode: "Service" });
+		assert.deepEqual(result.calls, [
+			"rescan", "owner", { enable_tun_mode: false }, "stop", "uninstall", "restart", "refresh", "rescan",
+		]);
+		assert.equal(result.notices.filter(text => text.endsWith("uninstallSuccess")).length, 1);
+	});
+
+	test(platform + " never stops or removes a service when the core does not confirm TUN is off", async () => {
+		for (const snapshot of [{ data: { tun: { enable: true } } }, { data: { mode: "rule" } }, { data: { tun: {} } }]) {
+			const result = await remove({ enabled: true, serviceMode: true, snapshot });
+			assert.deepEqual(result.calls, ["rescan", "owner", { enable_tun_mode: false }, "refresh", "rescan"]);
+			assert.match(result.notices.at(-1), /未确认.*关闭/);
+		}
+	});
+
+	test(platform + " allows unconfigured TUN only with a valid current snapshot and no pending disable", async () => {
+		for (const data of [{ mode: "rule" }, { mode: "rule", tun: {} }, { mode: "rule", tun: null }]) {
+			const result = await remove({ serviceMode: true, snapshot: { data } });
+			assert.deepEqual(result.calls, ["rescan", "owner", "stop", "uninstall", "restart", "refresh", "rescan"]);
+		}
+		for (const snapshot of [{}, { isError: true, data: { mode: "rule" } }, { data: { tun: { enable: true } } }]) {
+			const result = await remove({ serviceMode: true, snapshot });
+			assert.deepEqual(result.calls, ["rescan", "owner", "refresh", "rescan"]);
+			assert.match(result.notices.at(-1), /未确认.*关闭/);
+		}
+	});
+
+	test(platform + " recovers only after an acknowledged stop and reports failures without a false success", async () => {
+		for (const [errors, steps, message] of [
+			[{ stopFailure: "stop failed" }, ["stop"], "stop failed"],
+			[{ refusal: "denied" }, ["stop", "uninstall", "restart"], "denied"],
+			[{ restartFailure: "restart failed" }, ["stop", "uninstall", "restart"], "restart failed"],
+			[{ refusal: "denied", restartFailure: "restart failed" }, ["stop", "uninstall", "restart"], "denied\nrestart failed"],
+		]) {
+			const result = await remove({ serviceMode: true, ...errors });
+			assert.deepEqual(result.calls, ["rescan", "owner", ...steps, "refresh", "rescan"]);
+			assert.deepEqual(result.notices.filter(text => !text.startsWith("settings.statuses.")), [message]);
+		}
 	});
 }

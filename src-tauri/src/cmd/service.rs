@@ -35,15 +35,15 @@ pub async fn uninstall_service() -> CmdResult {
 }
 
 #[tauri::command]
-pub async fn windows_service_registered() -> CmdResult<bool> {
+pub async fn service_registered() -> CmdResult<bool> {
     #[cfg(windows)]
     {
         clash_verge_service_ipc::windows_service_registered()
             .await
             .stringify_err()
     }
-    #[cfg(not(windows))]
-    Ok(false)
+    #[cfg(unix)]
+    clash_verge_service_ipc::unix_service_registered().stringify_err()
 }
 
 #[tauri::command]

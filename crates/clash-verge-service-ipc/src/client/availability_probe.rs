@@ -141,17 +141,23 @@ type CachedQuery = (std::time::Instant, Result<ServiceAvailability, String>);
 #[cfg(unix)]
 static LAST_QUERY: tokio::sync::Mutex<Option<CachedQuery>> = tokio::sync::Mutex::const_new(None);
 
-/// Unix callers can skip opening an endpoint already known to be absent.
+/// Registration survives a stopped daemon. Never use the cached runtime probe
+/// to decide whether Settings can remove a service.
 #[cfg(unix)]
-pub async fn service_without_endpoint() -> Result<ServiceAvailability> {
+pub fn unix_service_registered() -> Result<bool> {
     #[cfg(target_os = "macos")]
     let registration = "/Library/LaunchDaemons/uk.bluelayer.client.service.plist";
     #[cfg(not(target_os = "macos"))]
     let registration = "/etc/systemd/system/bluelayer-mihomo-service.service";
-    if !std::path::Path::new(registration)
+    std::path::Path::new(registration)
         .try_exists()
-        .context("Unable to check service registration")?
-    {
+        .context("Unable to check service registration")
+}
+
+/// Unix callers can skip opening an endpoint already known to be absent.
+#[cfg(unix)]
+pub async fn service_without_endpoint() -> Result<ServiceAvailability> {
+    if !unix_service_registered()? {
         return Ok(ServiceAvailability::NotInstalled);
     }
 

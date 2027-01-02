@@ -42,7 +42,7 @@ function fixture({ proxy, tun, platform = "windows", ignore = false, reject = fa
 	return { hook: exports.useTunMode, writes, reads, verge, runtime };
 }
 
-const windowsReads = ["getSystemProxy", "getAutotemProxy", "getSystemState", "windowsServiceRegistered"];
+const stateReads = ["getSystemProxy", "getAutotemProxy", "getSystemState", "serviceRegistered"];
 
 for (const proxy of [true, false]) {
 	test(`Windows TUN on and off preserve system proxy ${proxy}`, async () => {
@@ -53,7 +53,7 @@ for (const proxy of [true, false]) {
 			assert.equal(f.verge.enable_system_proxy, proxy);
 			assert.equal(f.hook().enabled, target);
 		}
-		assert.deepEqual(f.reads, [...windowsReads, ...windowsReads]);
+		assert.deepEqual(f.reads, [...stateReads, ...stateReads]);
 	});
 }
 
@@ -67,14 +67,16 @@ test("Windows ignored TUN write leaves indicator on the observed core state", as
 test("service refusal retains the original error and refreshes Windows proxy and service state", async () => {
 	const f = fixture({ proxy: true, tun: false, reject: true });
 	await assert.rejects(f.hook().setTunMode(true), /service refused/);
-	assert.deepEqual(f.reads, windowsReads);
+	assert.deepEqual(f.reads, stateReads);
 	assert.equal(f.hook().enabled, false);
 	assert.equal(f.verge.enable_system_proxy, true);
 });
 
-test("non-Windows TUN transition retains the existing switch policy", async () => {
-	const f = fixture({ proxy: true, tun: false, platform: "macos" });
-	await f.hook().setTunMode(true);
-	assert.deepEqual(f.writes, [{ enable_tun_mode: true, enable_system_proxy: false }]);
-	assert.deepEqual(f.reads, ["getSystemProxy", "getAutotemProxy"]);
-});
+for (const platform of ["linux", "macos"]) {
+	test(platform + " keeps its switch policy and refreshes proxy and service state", async () => {
+		const f = fixture({ proxy: true, tun: false, platform });
+		await f.hook().setTunMode(true);
+		assert.deepEqual(f.writes, [{ enable_tun_mode: true, enable_system_proxy: false }]);
+		assert.deepEqual(f.reads, stateReads);
+	});
+}

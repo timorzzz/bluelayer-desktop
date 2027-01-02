@@ -636,8 +636,8 @@ export const uninstallService = async () => {
 	return invoke<void>("uninstall_service");
 };
 
-export const windowsServiceRegistered = () =>
-	invoke<boolean>("windows_service_registered");
+export const serviceRegistered = () =>
+	invoke<boolean>("service_registered");
 
 // 重装系统服务
 export const reinstallService = async () => {
