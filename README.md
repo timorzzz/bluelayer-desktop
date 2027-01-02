@@ -1,12 +1,12 @@
 # Bluelayer 桌面客户端
 
-Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前源码基于已发布的测试版 `v1.0.7-beta.11`。`v1.0.7-beta.4` 已由维护者确认在三个平台运行稳定。
+Windows、macOS 和 Ubuntu 共用这个仓库的 `main` 分支。当前源码为 `v1.0.7-beta.12`，尚未打包。`v1.0.7-beta.4` 已由维护者确认在三个平台运行稳定。
 
-## 后续源码
+## 1.0.7-beta.12 源码
+
+[桌面延迟测试](docs/desktop-latency.md)改为 Cloudflare 和 Google 双地址 HTTPS 204 校验，每条线路取有效最低值，失败最多补测一次。
 
 Windows 在设置的虚拟网卡模式旁显示卸载图标。服务停止时仍可卸载，未安装时图标置灰。已发布的 beta.11 安装包保持原样。
-
-[桌面端延迟测试流程与五份安装包的内核实测](docs/desktop-latency.md)涵盖入口、分组、并发、统一延迟计时、状态判定与缓存。
 
 ## 1.0.7-beta.11 测试安装包
 

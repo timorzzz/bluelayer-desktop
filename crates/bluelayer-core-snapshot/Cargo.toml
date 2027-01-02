@@ -11,6 +11,7 @@ hyper = { version = "1.8", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 scopeguard = "1.2.0"
+percent-encoding = "2.3.2"
 
 [lints]
 workspace = true

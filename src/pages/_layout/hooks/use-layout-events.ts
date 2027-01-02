@@ -4,6 +4,7 @@ import { useEffect } from 'react'
 
 import { useListen } from '@/hooks/use-listen'
 import { queryClient } from '@/services/query-client'
+import routeLatency from '@/services/route-latency'
 
 export const useLayoutEvents = (
   handleNotice: (payload: [string, string]) => void,
@@ -42,6 +43,13 @@ export const useLayoutEvents = (
           console.error('[Event Listener] Registration failed:', error),
         )
     }
+
+    register(
+      listen('bluelayer://managed-routes-updated', () => {
+        routeLatency.reset()
+        revalidateKeys(['getRules'])
+      }),
+    )
 
     register(
       addListener('verge://refresh-clash-config', async () => {

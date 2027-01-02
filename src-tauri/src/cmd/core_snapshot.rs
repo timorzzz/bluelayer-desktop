@@ -68,6 +68,25 @@ pub async fn read_bluelayer_core_snapshot(kind: CoreSnapshotKind) -> CmdResult<V
     })
 }
 
+#[tauri::command]
+pub async fn test_bluelayer_route_delay(
+    name: String,
+    provider: Option<String>,
+    target: bluelayer_core_snapshot::latency::DelayTarget,
+    timeout_ms: u32,
+) -> CmdResult<u32> {
+    let socket = dirs::ipc_path().map_err(|_| SnapshotError::Connection.code())?;
+    bluelayer_core_snapshot::latency::probe(
+        &socket.to_string_lossy(),
+        &name,
+        provider.as_deref(),
+        target,
+        timeout_ms,
+    )
+    .await
+    .map_err(|error| error.code().into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

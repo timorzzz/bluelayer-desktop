@@ -17,6 +17,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
+use tauri::Emitter as _;
 use tokio::task::AbortHandle;
 
 // Network waits are outside APPLY_LOCK. Invalidate old downloads on logout, including
@@ -85,6 +86,8 @@ fn schedule(mut plan: memory_providers::RefreshPlan) {
                 return;
             }
             if apply(next).await.is_ok() {
+                // The subscription URL and route names can stay the same across provider changes.
+                let _ = Handle::app_handle().emit("bluelayer://managed-routes-updated", ());
                 Handle::refresh_clash();
             }
         }

@@ -1,12 +1,12 @@
 import { useLockFn } from 'ahooks'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import { useProfiles } from '@/hooks/use-profiles'
 import { useProxySelection } from '@/hooks/use-proxy-selection'
 import { useAppData } from '@/providers/app-data-context'
-import delayManager from '@/services/delay'
 import { currentSelectionScope, MANAGED_PROFILE_ID } from '@/services/managed-selection'
 import { showNotice } from '@/services/notice-service'
+import routeLatency from '@/services/route-latency'
 import { isBuiltInProxy } from '@/utils/bluelayer-diagnostics'
 import { chooseSmartRouteGroup } from '@/utils/home-route-group'
 
@@ -21,24 +21,20 @@ export type HomeRouteOption = {
   port?: number
 }
 
-type ProxyGroupOption = {
-  name: string
-  now: string
-  all: string[]
+type GroupSnapshot = {
+  name?: string
+  now?: string
   type?: string
+  all?: Array<string | { name?: string; provider?: string; type?: string }>
 }
 
-type ProxyState = {
-  proxyData: {
-    groups: ProxyGroupOption[]
-    records: Record<string, any>
-  }
-  selection: {
-    group: string
-    proxy: string
-  }
-  displayProxy: any
+type ProxySnapshot = {
+  groups?: GroupSnapshot[]
+  global?: GroupSnapshot
+  records?: Record<string, any>
 }
+
+type ManualGroup = { profileId: string | null; name: string } | null
 
 const STORAGE_KEY_MANUAL_GROUP = 'clash-verge-manual-proxy-group'
 const STORAGE_KEY_GROUP = 'clash-verge-selected-proxy-group'
@@ -50,13 +46,103 @@ const normalizePolicyName = (value?: unknown) =>
       ? String(value)
       : ''
 
-const extractName = (item: unknown) =>
-  typeof item === 'string'
-    ? normalizePolicyName(item)
-    : normalizePolicyName((item as { name?: unknown } | null)?.name)
+const profileScope = (uid?: string | null) =>
+  uid && uid !== MANAGED_PROFILE_ID ? uid : currentSelectionScope()?.hash ?? null
+
+const matchPolicy = (rules: unknown) => {
+  if (!Array.isArray(rules)) return ''
+  for (let index = rules.length - 1; index >= 0; index -= 1) {
+    const rule = rules[index]
+    if (typeof rule?.type === 'string' && rule.type.toUpperCase() === 'MATCH') {
+      const policy = normalizePolicyName(rule.proxy)
+      if (policy) return policy
+    }
+  }
+  return ''
+}
+
+// Rendering and a post-refresh test must apply the same selection rules, even
+// when React has not rendered the freshly refetched proxy snapshot yet.
+function resolveRoutes(
+  proxies: ProxySnapshot | undefined,
+  mode: string,
+  rules: unknown,
+  scope: string | null,
+  manual: ManualGroup,
+) {
+  const records = proxies?.records ?? {}
+  const normalizeGroup = (group: GroupSnapshot, fallbackName?: string) => {
+    const all = new Set<string>()
+    const providers = new Map<string, string>()
+    const names = new Set<string>()
+    for (const item of Array.isArray(group.all) ? group.all : []) {
+      const name = normalizePolicyName(typeof item === 'string' ? item : item?.name)
+      if (!name) continue
+      all.add(name)
+      const member = typeof item === 'string' ? null : item
+      if (isBuiltInProxy(name, records[name]?.type ?? member?.type)) continue
+      names.add(name)
+      if (!records[name] && member?.provider) providers.set(name, member.provider)
+    }
+    return {
+      name: normalizePolicyName(group.name || fallbackName),
+      now: normalizePolicyName(group.now),
+      type: group.type,
+      all: [...all],
+      names: [...names],
+      providers,
+    }
+  }
+
+  const byName = new Map<string, ReturnType<typeof normalizeGroup>>()
+  const register = (group?: GroupSnapshot, fallbackName?: string) => {
+    if (!group) return
+    const normalized = normalizeGroup(group, fallbackName)
+    if (normalized.name && !byName.has(normalized.name) && normalized.names.length) {
+      byName.set(normalized.name, normalized)
+    }
+  }
+  const match = matchPolicy(rules)
+  if (match) {
+    register(
+      proxies?.groups?.find(group => group.name === match)
+        ?? (proxies?.global?.name === match ? proxies.global : records[match]),
+      match,
+    )
+  }
+  for (const group of proxies?.groups ?? []) {
+    if (group.type === 'Selector') register(group)
+  }
+
+  const groups = [...byName.values()]
+  let selected: ReturnType<typeof normalizeGroup> | undefined
+  if (mode === 'global') {
+    if (proxies?.global) selected = normalizeGroup(proxies.global, 'GLOBAL')
+  } else if (mode !== 'direct') {
+    const manualName = manual?.profileId === scope
+      ? manual.name
+      : scope && localStorage.getItem(`${STORAGE_KEY_MANUAL_GROUP}:${scope}`)
+    const legacyName = scope && localStorage.getItem(`${STORAGE_KEY_GROUP}:${scope}`)
+    selected = chooseSmartRouteGroup(groups, manualName, legacyName)
+  }
+
+  const group = mode === 'direct' ? 'DIRECT' : selected?.name ?? ''
+  const fallback = mode === 'global' ? '' : selected?.all[0] || ''
+  const proxy = mode === 'direct' ? 'DIRECT' : selected?.now || fallback
+  const names = selected?.names ?? []
+  const providers = selected?.providers ?? new Map<string, string>()
+  // Exclude the currently connected node and delay history from the identity.
+  const key = JSON.stringify([scope, mode, group, names, [...providers]])
+  return { scope, groups, records, selection: { group, proxy }, names, providers, key }
+}
+
+type TestOptions = { timeout?: number; refresh?: () => Promise<unknown> }
+type Batch = { controller: AbortController; key?: string }
 
 export const useHomeRoutes = () => {
-  const { proxies, clashConfig, refreshProxy, rules, isCoreDataPending } = useAppData()
+  const {
+    proxies, clashConfig, rules, refreshProxy, refreshClashConfig, refreshRules, isCoreDataPending,
+  } = useAppData()
   const { current: currentProfile } = useProfiles()
   const { changeProxy } = useProxySelection({
     onSuccess: () => {
@@ -68,284 +154,92 @@ export const useHomeRoutes = () => {
     },
   })
 
-  const [state, setState] = useState<ProxyState>({
-    proxyData: {
-      groups: [],
-      records: {},
-    },
-    selection: {
-      group: '',
-      proxy: '',
-    },
-    displayProxy: null,
-  })
-  const [delayVersion, setDelayVersion] = useState(0)
-
   const mode = clashConfig?.mode?.toLowerCase() || 'rule'
   const isGlobalMode = mode === 'global'
   const isDirectMode = mode === 'direct'
-  const currentProfileId = currentProfile?.uid === MANAGED_PROFILE_ID
-    ? currentSelectionScope()?.hash ?? null
-    : currentProfile?.uid || null
-
-  const [manualSelection, setManualSelection] = useState<{
-    profileId: string | null
-    name: string
+  const scope = profileScope(currentProfile?.uid)
+  const [manualSelection, setManualSelection] = useState<ManualGroup>(null)
+  const snapshot = useMemo(
+    () => resolveRoutes(proxies, mode, rules, scope, manualSelection),
+    [proxies, mode, rules, scope, manualSelection],
+  )
+  // Keep the immediate switch confirmation until the next core snapshot.
+  const [confirmed, setConfirmed] = useState<{
+    source: typeof snapshot.selection
+    proxy: string
   } | null>(null)
+  const currentNode = confirmed?.source === snapshot.selection ? confirmed.proxy : snapshot.selection.proxy
+  const group = snapshot.selection.group
 
-  const matchPolicyName = useMemo(() => {
-    if (!Array.isArray(rules)) return ''
-    for (let index = rules.length - 1; index >= 0; index -= 1) {
-      const rule = rules[index]
-      if (!rule) continue
+  const activeBatch = useRef<Batch | null>(null)
+  const cancelRouteDelays = useCallback(() => activeBatch.current?.controller.abort(), [])
+  useLayoutEffect(() => () => cancelRouteDelays(), [cancelRouteDelays])
+  useLayoutEffect(() => {
+    const batch = activeBatch.current
+    if (batch?.key && batch.key !== snapshot.key) batch.controller.abort()
+  }, [snapshot.key])
 
-      if (
-        typeof rule?.type === 'string' &&
-        rule.type.toUpperCase() === 'MATCH'
-      ) {
-        const policy = normalizePolicyName(rule.proxy)
-        if (policy) return policy
-      }
-    }
-    return ''
-  }, [rules])
-
-  useEffect(() => {
-    if (!proxies) return
-
-    const groupsMap = new Map<string, ProxyGroupOption>()
-
-    const registerGroup = (group: any, fallbackName?: string) => {
-      if (!group && !fallbackName) return
-
-      const rawName =
-        typeof group?.name === 'string' && group.name.length > 0
-          ? group.name
-          : fallbackName
-      const name = normalizePolicyName(rawName)
-      if (!name || groupsMap.has(name)) return
-
-      const rawAll = (
-        Array.isArray(group?.all)
-          ? (group.all as Array<string | { name?: string }>)
-          : []
-      ) as Array<string | { name?: string }>
-
-      const allNames = rawAll
-        .map((item) => extractName(item))
-        .filter((value): value is string => value.length > 0)
-
-      const uniqueAll = Array.from(new Set(allNames))
-      if (!uniqueAll.some(member => !isBuiltInProxy(member, proxies.records?.[member]?.type))) return
-
-      groupsMap.set(name, {
-        name,
-        now: normalizePolicyName(group?.now),
-        all: uniqueAll,
-        type: group?.type,
-      })
-    }
-
-    if (matchPolicyName) {
-      const matchGroup =
-        proxies.groups?.find(
-          (g: { name: string }) => g.name === matchPolicyName,
-        ) ||
-        (proxies.global?.name === matchPolicyName ? proxies.global : null) ||
-        proxies.records?.[matchPolicyName]
-      registerGroup(matchGroup, matchPolicyName)
-    }
-
-    ;(proxies.groups || [])
-      .filter((g: { type?: string }) => g?.type === 'Selector')
-      .forEach((selectorGroup: any) => registerGroup(selectorGroup))
-
-    const filteredGroups = Array.from(groupsMap.values())
-
-    let newProxy = ''
-    let newDisplayProxy = null
-    let newGroup = ''
-
-    if (isDirectMode) {
-      newGroup = 'DIRECT'
-      newProxy = 'DIRECT'
-      newDisplayProxy = proxies.records?.DIRECT || { name: 'DIRECT' }
-    } else if (isGlobalMode && proxies.global) {
-      newGroup = 'GLOBAL'
-      newProxy = proxies.global.now || ''
-      newDisplayProxy = proxies.records?.[newProxy] || null
-    } else {
-      const manualName = manualSelection?.profileId === currentProfileId
-        ? manualSelection.name
-        : currentProfileId && localStorage.getItem(`${STORAGE_KEY_MANUAL_GROUP}:${currentProfileId}`)
-      const legacyName = currentProfileId && localStorage.getItem(`${STORAGE_KEY_GROUP}:${currentProfileId}`)
-      const group = chooseSmartRouteGroup(filteredGroups, manualName, legacyName)
-      if (group) {
-        newGroup = group.name
-        newProxy = group.now || group.all[0] || ''
-        newDisplayProxy = proxies.records?.[newProxy] || null
-      }
-    }
-
-    setState({
-      proxyData: {
-        groups: filteredGroups,
-        records: proxies.records || {},
-      },
-      selection: {
-        group: newGroup,
-        proxy: newProxy,
-      },
-      displayProxy: newDisplayProxy,
-    })
-  }, [proxies, isGlobalMode, isDirectMode, currentProfileId, manualSelection, matchPolicyName])
-
-  useEffect(() => {
-    const groupName = state.selection.group
-    if (!groupName || isDirectMode) return
-
-    const notify = () => setDelayVersion((value) => value + 1)
-    delayManager.setGroupListener(groupName, notify)
-
-    return () => {
-      delayManager.removeGroupListener(groupName)
-    }
-  }, [isDirectMode, state.selection.group])
+  const [delayVersion, setDelayVersion] = useState(0)
+  useLayoutEffect(() => {
+    if (!scope || !group || isDirectMode) return
+    return routeLatency.subscribe(scope, group, () => setDelayVersion(value => value + 1))
+  }, [scope, group, isDirectMode])
 
   const routeOptions = useMemo<HomeRouteOption[]>(() => {
-    // Refresh values read from the external delay cache when a batch finishes.
     void delayVersion
-    const sortFromCurrentGroup = (names: string[]) =>
-      names.reduce<HomeRouteOption[]>((acc, name) => {
-        const normalizedName = normalizePolicyName(name)
-        if (
-          !normalizedName ||
-          isBuiltInProxy(normalizedName, state.proxyData.records[normalizedName]?.type)
-        ) {
-          return acc
-        }
-
-        const record = state.proxyData.records[normalizedName] || null
-        const delay =
-          record && state.selection.group
-            ? delayManager.getDelayFix(record, state.selection.group)
-            : -1
-
-        acc.push({
-          name: normalizedName,
-          record,
-          delay,
-          source: 'runtime',
-          groupName: state.selection.group || undefined,
-          type: normalizePolicyName(record?.type) || undefined,
-          server: normalizePolicyName(record?.server) || undefined,
-          port: typeof record?.port === 'number' ? record.port : undefined,
-        })
-        return acc
-      }, [])
-
-    if (isDirectMode) {
-      return []
-    }
-
-    if (isGlobalMode && proxies?.global) {
-      const options = proxies.global.all
-        .filter((p: any) => {
-          const name = typeof p === 'string' ? p : p.name
-          return name !== 'DIRECT' && name !== 'REJECT'
-        })
-        .map((p: any) => (typeof p === 'string' ? p : p.name))
-
-      return sortFromCurrentGroup(options)
-    }
-
-    const group = state.selection.group
-      ? state.proxyData.groups.find((g) => g.name === state.selection.group)
-      : null
-
-    if (group) {
-      return sortFromCurrentGroup(group.all)
-    }
-
-    return []
-  }, [
-    delayVersion,
-    isDirectMode,
-    isGlobalMode,
-    proxies?.global,
-    state.proxyData.groups,
-    state.proxyData.records,
-    state.selection.group,
-  ])
-
-  const currentNode = useMemo(
-    () => state.selection.proxy,
-    [state.selection.proxy],
-  )
+    return snapshot.names.map(name => {
+      const record = snapshot.records[name] || null
+      return {
+        name,
+        record,
+        delay: scope ? routeLatency.getDelay(name, scope, group) : -1,
+        source: 'runtime',
+        groupName: group,
+        type: normalizePolicyName(record?.type) || undefined,
+        server: normalizePolicyName(record?.server) || undefined,
+        port: typeof record?.port === 'number' ? record.port : undefined,
+      }
+    })
+  }, [delayVersion, snapshot, scope, group])
 
   const changeGroup = useCallback(
     (newGroup: string) => {
       if (isGlobalMode || isDirectMode) return
-
-      if (currentProfileId) {
-        localStorage.setItem(`${STORAGE_KEY_MANUAL_GROUP}:${currentProfileId}`, newGroup)
-      }
-      setManualSelection({ profileId: currentProfileId, name: newGroup })
+      if (newGroup !== group) cancelRouteDelays()
+      if (scope) localStorage.setItem(`${STORAGE_KEY_MANUAL_GROUP}:${scope}`, newGroup)
+      setManualSelection({ profileId: scope, name: newGroup })
     },
-    [isDirectMode, isGlobalMode, currentProfileId],
+    [isDirectMode, isGlobalMode, scope, group, cancelRouteDelays],
   )
 
   const primaryGroup = useMemo(() => {
-    if (!state.selection.group) return null
+    if (!group) return null
     return (
-      state.proxyData.groups.find((group) => group.name === state.selection.group) ||
+      snapshot.groups.find(item => item.name === group) ||
       (isGlobalMode
         ? {
             name: 'GLOBAL',
-            now: state.selection.proxy,
-            all: routeOptions.map((item) => item.name),
+            now: currentNode,
+            all: snapshot.names,
             type: 'Selector',
           }
         : isDirectMode
           ? { name: 'DIRECT', now: 'DIRECT', all: ['DIRECT'] }
           : null)
     )
-  }, [
-    isDirectMode,
-    isGlobalMode,
-    routeOptions,
-    state.proxyData.groups,
-    state.selection.group,
-    state.selection.proxy,
-  ])
+  }, [isDirectMode, isGlobalMode, currentNode, snapshot, group])
 
   const switchRoute = useLockFn(async (item: HomeRouteOption) => {
     if (isDirectMode) return false
-
-    const newProxy = item.name
-    const currentGroup = state.selection.group
-    const previousProxy = state.selection.proxy
-
-    if (!currentGroup || !await changeProxy(currentGroup, newProxy, previousProxy)) {
-      return false
-    }
-
-    setState((prev) => ({
-      ...prev,
-      selection: {
-        ...prev.selection,
-        proxy: newProxy,
-      },
-      displayProxy: prev.proxyData.records[newProxy] || null,
-    }))
-
+    if (!group || !await changeProxy(group, item.name, currentNode)) return false
+    setConfirmed({ source: snapshot.selection, proxy: item.name })
     return true
   })
 
   const syncRouteToGlobal = useLockFn(async (routeName?: string) => {
     const targetProxy =
       normalizePolicyName(routeName) ||
-      state.selection.proxy ||
+      currentNode ||
       routeOptions[0]?.name ||
       ''
 
@@ -353,16 +247,7 @@ export const useHomeRoutes = () => {
       'GLOBAL', targetProxy, normalizePolicyName(proxies?.global?.now),
     )) return false
 
-    setState((prev) => ({
-      ...prev,
-      selection: {
-        ...prev.selection,
-        group: 'GLOBAL',
-        proxy: targetProxy,
-      },
-      displayProxy: prev.proxyData.records[targetProxy] || null,
-    }))
-
+    setConfirmed({ source: snapshot.selection, proxy: targetProxy })
     return true
   })
 
@@ -372,31 +257,56 @@ export const useHomeRoutes = () => {
     return switchRoute(firstRoute)
   })
 
-  const checkRouteDelays = useLockFn(async ({ timeout = 10000 } = {}) => {
-    const groupName = state.selection.group
-    if (!groupName || isDirectMode) return { testedCount: 0, successCount: 0 }
-
-    const names = [...new Set(routeOptions.map(item => item.name))]
-    await delayManager.checkListDelay(names, groupName, timeout)
-    await refreshProxy()
-    setDelayVersion(value => value + 1)
-    const successCount = names.filter(name => {
-      const delay = delayManager.getDelay(name, groupName)
-      return delay > 0 && delay < 100000
-    }).length
-    return { testedCount: names.length, successCount }
-
+  const checkRouteDelays = useLockFn(async ({ timeout = 10000, refresh }: TestOptions = {}) => {
+    const batch: Batch = { controller: new AbortController() }
+    activeBatch.current = batch
+    const { signal } = batch.controller
+    try {
+      let target = snapshot
+      if (refresh) {
+        await refresh()
+        if (signal.aborted) return null
+        const nextScope = profileScope(currentProfile?.uid)
+        const [config, latest, policies] = await Promise.all([
+          refreshClashConfig(), refreshProxy(), refreshRules(),
+        ])
+        if (signal.aborted || nextScope !== profileScope(currentProfile?.uid)) return null
+        // A failed TanStack refetch can carry old cached data alongside isError.
+        if (config.isError || latest.isError || policies.isError ||
+            !config.data || !latest.data || !Array.isArray(policies.data?.rules)) {
+          throw new Error('无法读取最新线路，请重试')
+        }
+        target = resolveRoutes(
+          latest.data, config.data.mode?.toLowerCase() || 'rule', policies.data.rules,
+          nextScope, manualSelection,
+        )
+      }
+      const { names, providers, scope: testScope, selection } = target
+      if (!testScope || !selection.group || !names.length) {
+        return { testedCount: 0, successCount: 0 }
+      }
+      if (testScope !== profileScope(currentProfile?.uid)) return null
+      batch.key = target.key
+      const result = await routeLatency.run(names, testScope, selection.group, timeout, signal, providers)
+      return signal.aborted || testScope !== profileScope(currentProfile?.uid) ? null : result
+    } catch (error) {
+      if (signal.aborted) return null
+      throw error
+    } finally {
+      if (activeBatch.current === batch) activeBatch.current = null
+    }
   })
 
   return {
+    cancelRouteDelays,
     changeGroup,
     checkRouteDelays,
     currentNode,
     isLoadingRoutes: isCoreDataPending && !routeOptions.length,
     primaryGroup,
-    groupOptions: state.proxyData.groups,
+    groupOptions: snapshot.groups,
     routeOptions,
-    selectedGroupName: state.selection.group,
+    selectedGroupName: group,
     selectDefaultRoute,
     syncRouteToGlobal,
     switchRoute,

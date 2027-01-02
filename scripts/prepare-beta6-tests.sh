@@ -2,15 +2,16 @@
 # Test only the runtime resources from the last verified desktop release.
 set -euo pipefail
 target="${BLUELAYER_BUILD_TARGET:?}"
+version="${BLUELAYER_TEST_RELEASE:-1.0.7-beta.5}"
 case "$target" in
-  x86_64-pc-windows-msvc) src=Bluelayer_1.0.7-beta.5_x64-setup.exe ;;
-  aarch64-apple-darwin) src=Bluelayer_1.0.7-beta.5_arm64.dmg ;;
-  x86_64-apple-darwin) src=Bluelayer_1.0.7-beta.5_x86_64.dmg ;;
-  x86_64-unknown-linux-gnu) src=Bluelayer_1.0.7-beta.5-1ubuntu22.04.1_amd64.deb ;;
+  x86_64-pc-windows-msvc) src=Bluelayer_${version}_x64-setup.exe ;;
+  aarch64-apple-darwin) src=Bluelayer_${version}_arm64.dmg ;;
+  x86_64-apple-darwin) src=Bluelayer_${version}_x86_64.dmg ;;
+  x86_64-unknown-linux-gnu) src=Bluelayer_${version}-1ubuntu22.04.1_amd64.deb ;;
   *) echo "Unsupported target $target" >&2; exit 1 ;;
 esac
-gh release download v1.0.7-beta.5 -p "$src"
-expected=$(awk -v name="$src" '$2 == name {print $1}' docs/SHA256SUMS-1.0.7-beta.5.txt)
+gh release download "v${version}" -p "$src"
+expected=$(awk -v name="$src" '$2 == name {print $1}' "docs/SHA256SUMS-${version}.txt")
 node -e '
   const [path, expected] = process.argv.slice(1)
   const hash = require("node:crypto").createHash("sha256")

@@ -151,6 +151,7 @@ function loadService(http, entries = []) {
 		"tauri-plugin-mihomo-api": {},
 		"@/services/managed-selection": { setSelectionScope() {} },
 		"@/services/cmds": commands,
+		"@/services/route-latency": { __esModule: true, default: { reset() {} } },
 		"@/services/query-client": {
 			queryClient: { invalidateQueries: async () => {}, resetQueries: async () => {} },
 		},

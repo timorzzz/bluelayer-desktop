@@ -1,5 +1,26 @@
 # Bluelayer 桌面端线路延迟测试
 
+## 1.0.7-beta.12 源码
+
+Windows、macOS 和 Ubuntu 使用同一套代码。右侧闪电测试当前列表，左侧刷新先同步订阅，再从最新配置、线路和规则中确定当前分组。两者共用操作锁。点击线路不会自动重测或换到最快的线路。
+
+| 步骤 | 行为 |
+| --- | --- |
+| 排队 | 排除内置项，按名称去重，最多 10 条线路并发。线路内按顺序采样。界面按帧合并更新，不等待随机延时或动画 |
+| 首测 | 分别向 `https://cp.cloudflare.com/generate_204` 和 `https://www.google.com/generate_204` 做一次内核 URL 测试 |
+| 验证 | 只允许指定目标。内核通过线路发出 HTTPS HEAD，要求 204，不跟随重定向。每个样本都核对目标专属记录的时间变化、存活状态和一致的正延迟。只存在于提供商中的线路使用该提供商的单节点接口 |
+| 补测 | 如果前两次有失败，补测最先失败的目标一次。两次都失败时补测 Cloudflare。每条最多三次，所有有效样本取最低值，全部失败显示超时 |
+| 结果 | 统计有效线路数，零成功不会提示测速成功。只读本次严格校验的内存缓存，按订阅范围、分组、目标集和线路隔离，有效期 30 分钟 |
+| 取消 | 切组、换模式或卸载页面时停止派发，已发送的内核请求可能继续至返回或超时，晚到结果不写入首页。订阅被替换、后台更新提供商或登出时清空结果 |
+
+沿用原有超时设置，默认每个样本 10 秒，内核参数上限 32767 毫秒。一次样本还预留 1.5 秒本地通信时间。开启统一延迟时，Mihomo 在同一预算内可能发两次 HEAD，状态由内核选定的响应决定。一次正常的双目标测速最多发四次 HEAD，补测后最多六次。没有修改统一延迟开关、代理模式或套餐逻辑。
+
+Mihomo 接口仅返回正耗时不足以证明目标返回 204。固定片段 `#bluelayer-204-v1` 把客户端的状态记录与普通健康检查分开，不发送给目标服务。内核没有返回可核对的新记录时按失败处理。
+
+[首页](../src/pages/home.tsx) · [列表和批次](../src/hooks/use-home-routes.ts) · [队列和缓存](../src/services/route-latency.ts) · [原生校验](../crates/bluelayer-core-snapshot/src/latency.rs) · [双内核回环验证](../scripts/tests/strict-delay-smoke.mjs)
+
+## 以下为 1.0.7-beta.11 历史记录
+
 适用于 Windows 普通版、内置 WebView2 版、macOS 双架构和 Ubuntu 的 [1.0.7-beta.11](https://github.com/timorzzz/bluelayer-desktop/releases/tag/v1.0.7-beta.11)。2027 年 1 月 2 日核对。此次仅记录测速现状，保留现有实现。
 
 **首页的毫秒数表示 Mihomo 对指定目标做 HTTP 测试时返回的计时值。** 它不能衡量吞吐量。一次点击有三种不同的时间，分别是内核计时、客户端等待单条线路的时间和整批完成时间。默认开启统一延迟时，内核通常只把第二次请求的时间报给界面。
@@ -80,7 +101,7 @@ flowchart TD
 - 前端按“组名 + 线路名”在当前 WebView 内存中缓存 30 分钟。手动批测仍重新测所有条目。缺少缓存时回退到内核最后一笔历史。历史延迟 0 也显示超时。缓存键没有账号、订阅版本或目标 URL。
 - 组通知按动画帧合并。预标记本身没有立即发组通知，实际渲染可能等到第一条结果或其他刷新。只在提供商列表出现而没有顶层记录的线路，可能统计为成功但列表仍显示 `--`。
 - 全部任务结束后再刷新一次 `/proxies` 和 `/providers/proxies` 快照，按缓存统计成功数。快照的查询重试不会触发逐条重测。闪电按钮在零成功时显示“此次测速没有线路返回有效延迟”。不会据此重排列表或自动切换到最低延迟。
-- 托盘用内核历史，0 或至少 10000 毫秒显示 `-ms`。这与首页的 100000 毫秒阈值不同。首页这条调用链没有显式申请面板测速宽限。服务端是否另有宽限策略需另外核对。
+- 更正：当前托盘隐藏了线路菜单。旧托盘菜单构造函数读取内核历史，其阈值未用于当前界面。首页这条调用链没有显式申请面板测速宽限。服务端是否另有宽限策略需另外核对。
 
 ## 已验证的行为
 
@@ -122,13 +143,13 @@ flowchart TD
 1. **误判**。使用可校验的固定响应，分别记录目标状态错误、连接失败、超时和本地 IPC 失败。把“有响应”和“符合连通性要求”分开统计。
 2. **耗时**。把 500 毫秒动画留在界面层，测试完成就释放并发名额。并发保持不变做前后对照，测首条、半数、全部完成时间和失败率。
 3. **准确性**。分别提供首次建连和复用连接两种数据。若要与手机比较，先约定两次独立测试的统计方式和总预算。
-4. **结果归属**。刷新后直接取最新快照，按订阅、分组、目标和批次隔离结果。换组、退出或重新拉取时丢弃旧批次，统一首页和托盘的状态口径。
+4. **结果归属**。刷新后直接取最新快照，按订阅、分组、目标和批次隔离结果。换组、退出或重新拉取时丢弃旧批次。
 
 ## 源码和复测入口
 
 - [首页入口](../src/pages/home.tsx#L382-L413) · [分组和测速](../src/hooks/use-home-routes.ts#L375-L389) · [组优先级](../src/utils/home-route-group.ts) · [内置项过滤](../src/utils/bluelayer-diagnostics.ts#L175-L196)
 - [订阅刷新](../src/services/bluelayer.ts#L1202-L1235) · [订阅加载与重试](../src/services/bluelayer.ts#L887-L987) · [快照整理](../src/services/cmds.ts#L246-L353)
-- [延迟队列与缓存](../src/services/delay.ts) · [统一延迟设置](../src/components/setting/setting-verge-advanced.tsx#L323-L337) · [本地连接池](../src-tauri/src/lib.rs#L58-L68) · [托盘显示](../src-tauri/src/core/tray/mod.rs#L592-L602)
+- [延迟队列与缓存](../src/services/delay.ts) · [统一延迟设置](../src/components/setting/setting-verge-advanced.tsx#L323-L337) · [本地连接池](../src-tauri/src/lib.rs#L58-L68) · [旧托盘菜单函数](../src-tauri/src/core/tray/mod.rs#L592-L602)
 - [插件延迟接口](https://github.com/timorzzz/tauri-plugin-mihomo/blob/1cc80bc0fbe1245315617f4cecd93710a152325b/src/mihomo.rs#L681-L705) · [IPC 读写计时](https://github.com/timorzzz/tauri-plugin-mihomo/blob/1cc80bc0fbe1245315617f4cecd93710a152325b/src/ipc.rs#L550-L613)
 - [Mihomo 控制器](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/hub/route/proxies.go#L106-L148) · [URLTest 计时和历史](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/adapter.go#L166-L282)
 - [独立验证脚本](https://github.com/timorzzz/bluelayer-desktop/blob/cd550e604b5cc9b7e336d4612fd1c01b9d06d65e/scripts/tests/desktop-latency-probe.mjs) · [验证环境和步骤](https://github.com/timorzzz/bluelayer-desktop/blob/cd550e604b5cc9b7e336d4612fd1c01b9d06d65e/.github/workflows/desktop-latency-check.yml)

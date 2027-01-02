@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::{fmt, io, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub mod latency;
 pub mod routing;
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -98,7 +99,7 @@ pub async fn reload_config_with_timeout(socket: &str, yaml: &str, timeout: Durat
     .map_err(|_| SnapshotError::Timeout)?
 }
 
-fn ipc_request(path: &'static str) -> hyper::http::request::Builder {
+fn ipc_request(path: &str) -> hyper::http::request::Builder {
     Request::builder()
         .uri(path)
         .header("Host", "localhost")

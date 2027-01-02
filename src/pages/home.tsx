@@ -198,6 +198,7 @@ const HomePage = () => {
   const { session, resumedFromLightweight } = useBluelayerState()
   const { clashConfig, refreshClashConfig, refreshProxy } = useAppData()
   const {
+    cancelRouteDelays,
     changeGroup,
     checkRouteDelays,
     currentNode: routeCurrentNode,
@@ -213,8 +214,7 @@ const HomePage = () => {
     toggleSystemProxy,
   } = useSystemProxyState()
 
-  const [isRetestingLatency, setIsRetestingLatency] = useState(false)
-  const [isRefreshingRoutes, setIsRefreshingRoutes] = useState(false)
+  const [routeAction, setRouteAction] = useState<'refresh' | 'test' | null>(null)
   const [isSwitchingTun, setIsSwitchingTun] = useState(false)
   const [isTogglingProtection, setIsTogglingProtection] = useState(false)
   const [pendingMode, setPendingMode] = useState<'rule' | 'global' | null>(null)
@@ -313,6 +313,7 @@ const HomePage = () => {
 
   const onChangeClashMode = useLockFn(async (mode: 'rule' | 'global') => {
     if (isPreparingRoutes) return
+    if (mode !== currentMode) cancelRouteDelays()
     setPendingMode(mode)
     try {
       // The command verifies the real core state, including same-mode retries.
@@ -379,36 +380,30 @@ const HomePage = () => {
     }
   })
 
-  const onRetestLatency = useLockFn(async () => {
-    if (!routeOptions.length) return
-    setIsRetestingLatency(true)
+  // One lock covers both buttons, including the subscription fetch. Progress
+  // is rendered for this action only and never delays a worker or the result.
+  const onRouteAction = useLockFn(async (action: 'refresh' | 'test') => {
+    const refreshing = action === 'refresh'
+    if (pendingMode || (!refreshing && !routeOptions.length)) return
+    setRouteAction(action)
     try {
       const result = await checkRouteDelays({
         timeout: verge?.default_latency_timeout || 10000,
+        refresh: refreshing ? refreshBluelayerSubscription : undefined,
       })
-      if (result?.successCount) showNotice.success(`测速完成，${result.successCount}/${result.testedCount} 条有响应`)
-      else showNotice.error('此次测速没有线路返回有效延迟')
+      if (!result) return
+      if (refreshing) setPublicIpSummary('线路已更新，请重新选择并连接')
+      if (!result.testedCount) {
+        showNotice.info(refreshing ? '线路已更新，当前没有可测试的线路' : '当前没有可测试的线路')
+      } else if (result.successCount) {
+        showNotice.success(`${refreshing ? '线路已更新' : '测速完成'}，${result.successCount}/${result.testedCount} 条有响应`)
+      } else {
+        showNotice.error(refreshing ? '线路已更新，但没有线路返回有效延迟' : '此次测速没有线路返回有效延迟')
+      }
     } catch (error) {
-      showNotice.error('线路测速失败', error)
+      showNotice.error(refreshing ? '重新获取线路失败' : '线路测速失败', error)
     } finally {
-      setIsRetestingLatency(false)
-    }
-  })
-
-  const onRefreshRoutes = useLockFn(async () => {
-    setIsRefreshingRoutes(true)
-    try {
-      await refreshBluelayerSubscription()
-      await Promise.all([refreshClashConfig(), refreshProxy()])
-      const result = await checkRouteDelays({
-        timeout: verge?.default_latency_timeout || 10000,
-      })
-      setPublicIpSummary('线路已更新，请重新选择并连接')
-      showNotice.success(`线路已更新，${result?.successCount || 0}/${result?.testedCount || 0} 条有响应`)
-    } catch (error) {
-      showNotice.error('重新获取线路失败', error)
-    } finally {
-      setIsRefreshingRoutes(false)
+      setRouteAction(null)
     }
   })
 
@@ -594,8 +589,8 @@ const HomePage = () => {
               <Box ref={routePanelRef} sx={{ position: 'relative' }}>
               <Stack direction="row" spacing={1.2} alignItems="center">
                 <Tooltip title="点击可以同步最新线路">
-                  <IconButton onClick={() => void onRefreshRoutes()} size="small" sx={{ width: 34, height: 34, border: '1px solid rgba(19, 31, 53, 0.14)', background: '#ffffff' }}>
-                    {isRefreshingRoutes ? <CircularProgress size={16} /> : <RefreshRounded sx={{ fontSize: 18 }} />}
+                  <IconButton aria-disabled={Boolean(routeAction || pendingMode)} onClick={() => void onRouteAction('refresh')} size="small" sx={{ width: 34, height: 34, border: '1px solid rgba(19, 31, 53, 0.14)', background: '#ffffff' }}>
+                    {routeAction === 'refresh' ? <CircularProgress size={16} /> : <RefreshRounded sx={{ fontSize: 18 }} />}
                   </IconButton>
                 </Tooltip>
                 <Box onClick={() => setRoutePanelOpen((value) => !value)} sx={{ flex: 1, height: 34, px: 1.2, display: 'flex', alignItems: 'center', gap: 1, border: '1px solid #5da1ec', background: '#ffffff', cursor: 'pointer' }}>
@@ -611,8 +606,8 @@ const HomePage = () => {
                   <ArrowDropDownRounded sx={{ color: '#9aa5b8', ml: activeRoute?.name ? 0 : 'auto' }} />
                 </Box>
                 <Tooltip title="测试线路的连通性，请在“断开连接”状态下在进行测试">
-                  <IconButton onClick={() => void onRetestLatency()} size="small" sx={{ width: 34, height: 34, border: '1px solid rgba(19, 31, 53, 0.14)', background: '#ffffff' }}>
-                    {isRetestingLatency ? <CircularProgress size={16} /> : <BoltRounded sx={{ fontSize: 18 }} />}
+                  <IconButton aria-disabled={Boolean(routeAction || pendingMode)} onClick={() => void onRouteAction('test')} size="small" sx={{ width: 34, height: 34, border: '1px solid rgba(19, 31, 53, 0.14)', background: '#ffffff' }}>
+                    {routeAction === 'test' ? <CircularProgress size={16} /> : <BoltRounded sx={{ fontSize: 18 }} />}
                   </IconButton>
                 </Tooltip>
               </Stack>

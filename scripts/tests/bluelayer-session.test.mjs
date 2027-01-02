@@ -60,6 +60,7 @@ function boot(stored, storage, native = { active: false }) {
 		loaded: [],
 		diagnostics: [],
 		selections: [],
+		latencyResets: 0,
 		resetQueries: [],
 		windowArgs: [],
 		windowCount: 0,
@@ -171,6 +172,7 @@ function boot(stored, storage, native = { active: false }) {
 		},
 		react: {},
 		"@/services/cmds": cmds,
+		"@/services/route-latency": { __esModule: true, default: { reset() { options.latencyResets++; } } },
 		"@/services/query-client": {
 			queryClient: {
 				cancelQueries: async () => {},
@@ -239,6 +241,16 @@ test("paid login activates exactly once, stores encrypted session and hashes the
 	);
 	await x.svc.refreshBluelayerSubscription();
 	assert.equal(x.stats().activated, 2);
+});
+test("latency snapshots expire on active subscription replacement and logout", async () => {
+	const x = boot();
+	await x.svc.loginBluelayer("fixture", "fake");
+	const initial = x.options.latencyResets;
+	assert.ok(initial > 0);
+	await x.svc.refreshBluelayerSubscription();
+	assert.equal(x.options.latencyResets, initial + 1);
+	await x.svc.logoutBluelayer();
+	assert.ok(x.options.latencyResets > initial + 1);
 });
 test("startup transport failure preserves the migrated legacy session and running proxy", async () => {
 	const x = boot(existing);

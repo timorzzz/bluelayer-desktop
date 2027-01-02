@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "bluelayer"
-version = "1.0.7-beta.11"
+version = "1.0.7-beta.12"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -755,6 +755,7 @@ dependencies = [
  "http-body-util",
  "hyper 1.9.0",
  "hyper-util",
+ "percent-encoding",
  "scopeguard",
  "serde",
  "serde_json",

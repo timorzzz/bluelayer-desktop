@@ -2,7 +2,7 @@ name: Verify desktop memory and lightweight sessions
 on:
   workflow_dispatch:
   push:
-    branches: ['development/desktop-1.0.7-beta.6', 'development/desktop-1.0.7-beta.7', 'development/desktop-1.0.7-beta.8', 'development/desktop-1.0.7-beta.9', 'development/desktop-1.0.7-beta.10', 'development/desktop-1.0.7-beta.11']
+    branches: ['development/desktop-1.0.7-beta.6', 'development/desktop-1.0.7-beta.7', 'development/desktop-1.0.7-beta.8', 'development/desktop-1.0.7-beta.9', 'development/desktop-1.0.7-beta.10', 'development/desktop-1.0.7-beta.11', 'development/desktop-1.0.7-beta.12']
 permissions:
   contents: read
 concurrency:
@@ -67,11 +67,12 @@ jobs:
         run: |
           pnpm run typecheck
           node --test scripts/tests/*.test.mjs
-      - name: Extract SHA-256 verified beta.5 test resources
+      - name: Extract SHA-256 verified beta.11 test resources
         id: assets
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          BLUELAYER_TEST_RELEASE: '1.0.7-beta.11'
         run: bash scripts/prepare-beta6-tests.sh
       - name: Check stable and alpha core configuration in memory
         if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
@@ -101,6 +102,17 @@ jobs:
         run: |
           cargo test --locked -p bluelayer-core-snapshot --lib
           node scripts/tests/core-snapshot-smoke.mjs "$BLUELAYER_BUILD_TARGET"
+      - name: Verify strict HTTPS status and delay with both cores
+        if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
+        run: node scripts/tests/strict-delay-smoke.mjs "$BLUELAYER_BUILD_TARGET"
+      - name: Report public endpoint status without following redirects
+        if: runner.os == 'Linux'
+        run: |
+          for host in cp.cloudflare.com www.google.com; do
+            code=$(curl -sS --head --max-time 10 --output /dev/null --write-out '%{http_code}' "https://$host/generate_204") || code=unavailable
+            echo "$host HEAD returned $code"
+            if [[ "$code" != 204 ]]; then echo "::warning::$host did not return 204 from this runner"; fi
+          done
       - name: Check single-shot background service probes
         if: ${{ !cancelled() && steps.assets.outcome == 'success' }}
         env:

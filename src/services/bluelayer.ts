@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import routeLatency from "@/services/route-latency";
 import { selectNodeForGroup } from "tauri-plugin-mihomo-api";
 
 import {
@@ -352,6 +353,7 @@ function saveManagedSubscriptionCache(cache: ManagedSubscriptionCache | null) {
 }
 
 function clearManagedSubscriptionCache() {
+	routeLatency.reset();
 	setSelectionScope(null);
 	saveManagedSubscriptionCache(null);
 }
@@ -893,6 +895,7 @@ async function loadRoutes(generation: number, baseUrl: string, subscriptionUrl: 
 		loadManagedSubscription(url + (url.includes("?") ? "&" : "?") + "t=" + Date.now(), binding),
 	));
 	checkSession(generation);
+	if (status === "notice" || status === "ready") routeLatency.reset();
 	if (status === "notice") return status;
 	if (status !== "ready") {
 		throw new BluelayerOperationError("订阅加载失败，请重试", "activation_rejected");

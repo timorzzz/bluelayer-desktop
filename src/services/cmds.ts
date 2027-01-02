@@ -347,7 +347,8 @@ export async function calcuProxyProviders() {
 			.sort()
 			.filter(
 				([_, item]) =>
-					item?.vehicleType === "HTTP" || item?.vehicleType === "File",
+					// Private providers are materialized in memory before core activation.
+					["HTTP", "File", "Inline"].includes(String(item?.vehicleType)),
 			),
 	);
 }
