@@ -1,7 +1,7 @@
 name: Verify Windows service recovery
 on:
   push:
-    branches: [development/desktop-1.0.7-beta.11-service, development/windows-tun-uninstall]
+    branches: [development/desktop-1.0.7-beta.11-service, development/windows-tun-uninstall, development/windows-service-removal-check]
   workflow_dispatch:
 permissions:
   contents: read
@@ -52,6 +52,27 @@ jobs:
         env:
           BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
         run: ./scripts/tests/windows-service-recovery.ps1
+  removal:
+    runs-on: windows-2022
+    if: github.repository == 'timorzzz/bluelayer-desktop'
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: '1.91.0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the uninstall helper only
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --locked -p clash_verge_service_ipc --features standalone --bin bluelayer-mihomo-service-uninstall
+      - name: Verify delayed SCM deletion against the original beta.12 helper
+        shell: pwsh
+        env:
+          BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
+        run: ./scripts/tests/windows-service-removal.ps1
   desktop:
     runs-on: windows-2022
     timeout-minutes: 60

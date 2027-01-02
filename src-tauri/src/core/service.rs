@@ -57,10 +57,13 @@ fn uninstall_service() -> Result<()> {
     };
 
     if !status.success() {
-        bail!(
-            "failed to uninstall service with status {}",
-            status.code().unwrap_or(-1)
-        );
+        // A legacy helper can report failure during SCM deletion. Never
+        // override an elevation error, unknown status or unverified result.
+        if status.code() != Some(1) {
+            bail!("卸载虚拟网卡服务失败，退出码 {}", status.code().unwrap_or(-1));
+        }
+        clash_verge_service_ipc::confirm_windows_service_removal().context("卸载助手返回 1，未能确认服务已卸载")?;
+        logging!(info, Type::Service, "卸载助手返回 1，已核实服务已移除且自动恢复已关闭");
     }
 
     Ok(())

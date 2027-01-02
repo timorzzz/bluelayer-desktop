@@ -22,6 +22,9 @@ async fn settings_service_registration() -> Result<()> {
     };
     let registered = clash_verge_service_ipc::windows_service_registered().await?;
     assert_eq!(registered, expected.parse::<bool>()?);
+    // A stopped service must never satisfy the desktop's fallback after exit 1.
+    let confirmed = clash_verge_service_ipc::confirm_windows_service_removal();
+    assert_eq!(confirmed.is_ok(), !registered);
     assert_ne!(probe_availability().await?, ServiceAvailability::Ready);
     Ok(())
 }

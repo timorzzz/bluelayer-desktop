@@ -1,5 +1,6 @@
 //! Windows installer and Settings share one SCM lifecycle. Only an explicitly
 //! selected service is restored. Preferences survive removal of the app directory.
+use crate::windows_scm::{MARKED_FOR_DELETE, NAME, NOT_INSTALLED, PREFERENCE, VALUE, preference, wait_for_removal};
 use crate::{IPC_AUTH_EXPECT, IPC_PATH, IpcCommand, core::structure::Response};
 use anyhow::{Context as _, Result, bail, ensure};
 use kode_bridge::IpcHttpClient;
@@ -19,17 +20,12 @@ use std::{
 };
 use winreg::{
     RegKey,
-    enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY},
+    enums::{HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY},
 };
 
-const NAME: &str = "bluelayer_mihomo_service";
 const BINARY: &str = "bluelayer-mihomo-service.exe";
-const PREFERENCE: &str = r"SOFTWARE\uk.bluelayer.client\Installer";
-const VALUE: &str = "RestoreService";
 const TIMEOUT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(100);
-const NOT_INSTALLED: i32 = 1060;
-const MARKED_FOR_DELETE: i32 = 1072;
 
 // Original x64 service + installer pairs from beta.9 and beta.10, respectively.
 // Both packaging modes shipped the same pair for each release. Never execute,
@@ -69,19 +65,6 @@ fn legacy_pair() -> bool {
         return false;
     };
     LEGACY_PAIRS.contains(&(image.as_str(), helper.as_str()))
-}
-
-fn preference() -> Result<Option<bool>> {
-    let value = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(PREFERENCE, KEY_READ | KEY_WOW64_64KEY)
-        .and_then(|key| key.get_value::<u32, _>(VALUE));
-    match value {
-        Ok(0) => Ok(Some(false)),
-        Ok(1) => Ok(Some(true)),
-        Ok(_) => bail!("Invalid service preference"),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
-    }
 }
 
 fn remember(enabled: bool) -> Result<()> {
@@ -262,12 +245,14 @@ pub fn uninstall() -> Result<()> {
             remember(svc.query_config()?.start_type != ServiceStartType::Disabled && preference()? != Some(false))?;
         }
         stop(&svc)?;
-        svc.delete()?;
+        match svc.delete() {
+            Ok(()) => {}
+            Err(platform_lib::Error::Winapi(err))
+                if matches!(err.raw_os_error(), Some(MARKED_FOR_DELETE | NOT_INSTALLED)) => {}
+            Err(err) => return Err(err.into()),
+        }
         drop(svc);
-        ensure!(
-            open(&scm, ServiceAccess::empty())?.is_none(),
-            "Bluelayer service is still registered"
-        );
+        wait_for_removal(&scm, TIMEOUT)?;
     }
     Ok(())
 }

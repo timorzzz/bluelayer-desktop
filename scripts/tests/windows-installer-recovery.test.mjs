@@ -171,3 +171,39 @@ test("process cleanup still stops stable and alpha cores but never kills the ser
 	assert.match(cleanup, /::KillProcess "bluelayer-mihomo-alpha\.exe"/);
 	assert.doesNotMatch(script, /(?:KillProcess\w*|taskkill)\b.*bluelayer-mihomo-service\.exe/i);
 });
+
+test("upgrade wizard remembers the previous service before the legacy uninstaller removes it", () => {
+	ordered(
+		block("Function PageLeaveReinstall", "FunctionEnd"),
+		/^StrCpy \$UpgradeService ""$/m,
+		/^\$\{If\} \$UpdateMode = 1\nGoto reinst_done$/m,
+		/^reinst_uninstall:$/m,
+		/^\$\{If\} \$WixMode <> 1\n\$\{AndIf\} \$R0 = 1$/m,
+		/^Call CaptureUpgradeService$/m,
+		/^ReadRegStr .* "UninstallString"$/m,
+		/^ExecWait /m,
+		/^\$\{If\} \$0 <> 0$/m,
+		/^StrCpy \$UpgradeService ""$/m,
+	);
+	const capture = block("Function CaptureUpgradeService", "FunctionEnd");
+	assert.match(capture, /ReadRegDWORD .*\\Services\\bluelayer_mihomo_service" "Start"/);
+	assert.doesNotMatch(capture, /WriteReg|Exec|service-bin/i);
+});
+
+test("migration keeps explicit opt-out, disabled service and profile deletion intact", () => {
+	ordered(
+		block("Function CaptureUpgradeService", "FunctionEnd"),
+		/\$0 == "2"/, /\$0 == "3"/, /StrCpy \$UpgradeService 1/,
+		/\$0 == "4"/, /StrCpy \$UpgradeService 0/,
+	);
+	ordered(
+		block("Function ApplyUpgradeService", "FunctionEnd"),
+		/\$UpgradeService == ""\nReturn/,
+		/ReadRegDWORD .* "RestoreService"\n\$\{If\} \$\{Errors\}/,
+		/SetShellVarContext current/,
+		/\$\{IfNot\} \$\{FileExists\} .*BUNDLEID/,
+		/StrCpy \$UpgradeService 0/,
+		/WriteRegDWORD HKLM .* "RestoreService" \$UpgradeService/,
+	);
+	ordered(block("!macro PrepareDesktopService"), /Call ApplyUpgradeService/, /"--prepare"/);
+});

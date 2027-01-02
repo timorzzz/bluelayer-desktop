@@ -139,8 +139,9 @@ const ProxyControlSwitches = ({
   const [serviceBusy, setServiceBusy] = useState(false)
   const { indicator: systemProxyIndicator, toggleSystemProxy } =
     useSystemProxyState()
-  const { isServiceOk, isTunModeAvailable, mutateSystemState } =
-    useSystemState()
+  const {
+    isAdminMode, isServiceMode, isServiceOk, isTunModeAvailable, mutateSystemState,
+  } = useSystemState()
 
   const sysproxyRef = useRef<DialogRef>(null)
   const tunRef = useRef<DialogRef>(null)
@@ -160,7 +161,15 @@ const ProxyControlSwitches = ({
     await setTunMode(value)
   }
 
-  const canUninstall = windows ? (registered ?? isServiceOk) : isServiceOk
+  // A working TUN can belong to an elevated sidecar with no Windows service.
+  // Never use the adapter switch as proof that a service can be removed.
+  const canUninstall = isServiceOk || (windows && (registered === true || isServiceMode))
+  const adminWithoutService =
+    windows && isAdminMode && registered === false && !canUninstall
+  const showInstaller = !isTunModeAvailable || adminWithoutService
+  const installTitle = adminWithoutService
+    ? '管理员权限可直接使用虚拟网卡。未安装后台服务，点击安装后可普通启动。'
+    : t('settings.sections.proxyControl.actions.installService')
   const uninstallTitle = !windows
     ? t('settings.sections.proxyControl.actions.uninstallService')
     : canUninstall
@@ -174,12 +183,28 @@ const ProxyControlSwitches = ({
     setServiceBusy(true)
     try {
       if (action === 'install') {
+        if (adminWithoutService && tunEnabled && !(await ask(
+          '虚拟网卡正以管理员权限运行。安装后台服务会重启内核，连接可能短暂中断。是否继续？',
+          { title: '安装虚拟网卡服务', kind: 'warning' },
+        ))) return
         await installServiceAndRestartCore()
       } else {
-        if (windows && !(await ask(
-          '将关闭虚拟网卡并卸载 Bluelayer 后台服务，连接可能短暂中断。以后可点击扳手重新安装。是否继续？',
-          { title: '卸载虚拟网卡服务', kind: 'warning' },
-        ))) return
+        if (windows) {
+          const confirmed = await ask(
+            '将关闭虚拟网卡并卸载 Bluelayer 后台服务，连接可能短暂中断。以后可点击扳手重新安装。是否继续？',
+            { title: '卸载虚拟网卡服务', kind: 'warning' },
+          )
+          if (!confirmed) return
+          // Recheck after the dialog, before disabling a working adapter.
+          const current = await refreshRegistration()
+          if (current.isError || current.data === undefined) {
+            throw new Error('无法确认后台服务的安装状态，已取消卸载。')
+          }
+          if (!current.data) {
+            showNotice.info('未检测到 Bluelayer 后台服务，无需卸载。')
+            return
+          }
+        }
         if (tunEnabled) await handleTunToggle(false)
         await uninstallServiceAndRestartCore()
       }
@@ -227,25 +252,24 @@ const ProxyControlSwitches = ({
           extraIcons={
             <>
               {!isTunModeAvailable && (
-                <>
-                  <TooltipIcon
-                    title={windows ? WINDOWS_TUN_HINT : t('settings.sections.proxyControl.tooltips.tunUnavailable')}
-                    icon={WarningRounded}
-                    sx={{ color: 'warning.main', ml: 1 }}
-                  />
-                  <TooltipIcon
-                    title={t(
-                      'settings.sections.proxyControl.actions.installService',
-                    )}
-                    icon={BuildRounded}
-                    color="primary"
-                    disabled={serviceBusy}
-                    onClick={() => void manageService('install')}
-                    sx={{ ml: 1 }}
-                  />
-                </>
+                <TooltipIcon
+                  title={windows ? WINDOWS_TUN_HINT : t('settings.sections.proxyControl.tooltips.tunUnavailable')}
+                  icon={WarningRounded}
+                  sx={{ color: 'warning.main', ml: 1 }}
+                />
               )}
-              {(windows || canUninstall) && (
+              {showInstaller && (
+                <TooltipIcon
+                  title={installTitle}
+                  aria-label={installTitle}
+                  icon={BuildRounded}
+                  color="primary"
+                  disabled={serviceBusy}
+                  onClick={() => void manageService('install')}
+                  sx={{ ml: 1 }}
+                />
+              )}
+              {((windows && !adminWithoutService) || canUninstall) && (
                 <TooltipIcon
                   title={uninstallTitle}
                   aria-label={uninstallTitle}

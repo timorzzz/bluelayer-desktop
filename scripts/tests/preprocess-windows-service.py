@@ -9,6 +9,8 @@ before, loop = fragment.split("{{#each resources}}")
 body, after = loop.split("{{/each}}")
 preamble = """!include LogicLib.nsh
 !define PRODUCTNAME Bluelayer
+!define BUNDLEID uk.bluelayer.client
+Var UpgradeService
 Var PassiveMode
 Var UpdateMode
 Var DeleteAppDataCheckboxState

@@ -25,6 +25,8 @@ export const useTunMode = () => {
         refreshClashConfig(),
         queryClient.invalidateQueries({ queryKey: ['getSystemProxy'] }),
         queryClient.invalidateQueries({ queryKey: ['getAutotemProxy'] }),
+        windows && queryClient.invalidateQueries({ queryKey: ['getSystemState'] }),
+        windows && queryClient.invalidateQueries({ queryKey: ['windowsServiceRegistered'] }),
       ])
       confirmed = !runtime.isError && runtime.data?.tun?.enable === target
     }

@@ -70,6 +70,7 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+Var UpgradeService
 Var VC_REDIST_URL
 Var VC_REDIST_EXE
 Var VC_RUNTIME_READY
@@ -293,6 +294,7 @@ Function PageReinstallUpdateSelection
   ${EndIf}
 FunctionEnd
 Function PageLeaveReinstall
+  StrCpy $UpgradeService ""
   ${NSD_GetState} $R2 $R1
 
   ; If migrating from Wix, always uninstall
@@ -330,6 +332,11 @@ Function PageLeaveReinstall
   ${EndIf}
 
   reinst_uninstall:
+    ; Older uninstallers delete the SCM entry before Section Install runs.
+    ${If} $WixMode <> 1
+    ${AndIf} $R0 = 1
+      Call CaptureUpgradeService
+    ${EndIf}
     HideWindow
     ClearErrors
 
@@ -351,6 +358,7 @@ Function PageLeaveReinstall
 
     ${If} $0 <> 0
     ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      StrCpy $UpgradeService ""
       ; User cancelled wix uninstaller? return to select un/reinstall page
       ${If} $WixMode = 1
       ${AndIf} $0 = 1602
@@ -638,6 +646,46 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; Read only the existing machine service, never an executable from the old
+; installation. Keep this evidence in memory until the user commits the upgrade.
+Function CaptureUpgradeService
+  StrCpy $UpgradeService ""
+  ClearErrors
+  ReadRegDWORD $0 HKLM "SYSTEM\CurrentControlSet\Services\bluelayer_mihomo_service" "Start"
+  ${If} $0 == "2"
+  ${OrIf} $0 == "3"
+    StrCpy $UpgradeService 1
+  ${ElseIf} $0 == "4"
+    StrCpy $UpgradeService 0
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
+Function ApplyUpgradeService
+  ${If} $UpgradeService == ""
+    Return
+  ${EndIf}
+  ; A newer uninstaller records the user's decision itself. Never overwrite it.
+  ; Legacy uninstallers delete the roaming profile when removing app data.
+  SetRegView 64
+  ClearErrors
+  ReadRegDWORD $0 HKLM "SOFTWARE\uk.bluelayer.client\Installer" "RestoreService"
+  ${If} ${Errors}
+    ClearErrors
+    SetShellVarContext current
+    ${IfNot} ${FileExists} "$APPDATA\${BUNDLEID}\*.*"
+      StrCpy $UpgradeService 0
+    ${EndIf}
+    SetShellVarContext all
+    WriteRegDWORD HKLM "SOFTWARE\uk.bluelayer.client\Installer" "RestoreService" $UpgradeService
+    ${If} ${Errors}
+      !insertmacro DesktopServiceError "Cannot preserve service preference"
+    ${EndIf}
+  ${EndIf}
+  SetRegView lastused
+  ClearErrors
+FunctionEnd
+
 !macro PrepareDesktopService
   !insertmacro CheckDesktopServiceDirectory
   ClearErrors
@@ -652,6 +700,7 @@ FunctionEnd
   ${If} ${Errors}
     !insertmacro DesktopServiceError "Cannot extract service helpers"
   ${EndIf}
+  Call ApplyUpgradeService
   !insertmacro RunDesktopServiceHelper "bluelayer-mihomo-service-install.exe" "--prepare"
   File /a "/oname=bluelayer-mihomo-service.exe" "${DESKTOP_SERVICE_DAEMON_SRC}"
   AllowSkipFiles on

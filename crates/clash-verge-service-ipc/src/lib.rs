@@ -3,6 +3,11 @@ mod core;
 #[cfg(feature = "client")]
 mod client;
 
+#[cfg(all(windows, any(feature = "client", feature = "standalone")))]
+mod windows_scm;
+#[cfg(all(windows, feature = "client"))]
+pub use windows_scm::confirm_windows_service_removal;
+
 #[cfg(all(windows, feature = "standalone"))]
 pub mod windows_service;
 

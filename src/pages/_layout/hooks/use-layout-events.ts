@@ -71,6 +71,7 @@ export const useLayoutEvents = (
           'getRunningMode',
           'isServiceAvailable',
           'getSystemState',
+          'windowsServiceRegistered',
         ])
       }),
     )

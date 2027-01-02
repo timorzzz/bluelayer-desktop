@@ -29,13 +29,15 @@ const executeWithErrorHandling = async (
 }
 
 export const useServiceUninstaller = (windowsTunRow: boolean) => {
-  const { mutateSystemState } = useSystemState()
+  const { mutateSystemState, isServiceOk, isServiceMode } = useSystemState()
   const registration = useQuery({
-    queryKey: ['windowsServiceRegistered'],
+    // The pipe may appear after the first SCM lookup during an upgrade.
+    queryKey: ['windowsServiceRegistered', isServiceOk, isServiceMode],
     queryFn: windowsServiceRegistered,
     enabled: windowsTunRow,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: 'always',
+    staleTime: 0,
     refetchInterval: 30_000,
     retry: false,
   })

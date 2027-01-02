@@ -85,18 +85,16 @@ where
 // is unavailable. Query only this application's service, without elevation.
 #[cfg(windows)]
 fn open_windows_service() -> Result<Option<platform_lib::service::Service>> {
+    use crate::windows_scm::{NAME, NOT_INSTALLED};
     use platform_lib::{
         service::ServiceAccess,
         service_manager::{ServiceManager, ServiceManagerAccess},
     };
-    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("Unable to connect to Windows SCM")?;
-    match manager.open_service("bluelayer_mihomo_service", ServiceAccess::QUERY_STATUS) {
+    match manager.open_service(NAME, ServiceAccess::QUERY_STATUS) {
         Ok(service) => Ok(Some(service)),
-        Err(platform_lib::Error::Winapi(error)) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
-            Ok(None)
-        }
+        Err(platform_lib::Error::Winapi(error)) if error.raw_os_error() == Some(NOT_INSTALLED) => Ok(None),
         Err(error) => Err(error).context("Unable to open Bluelayer service in Windows SCM"),
     }
 }
