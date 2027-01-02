@@ -1,0 +1,38 @@
+name: Reproduce legacy Windows service loss and check migration
+on:
+  push:
+    branches: [development/windows-legacy-upgrade-check]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'timorzzz/bluelayer-desktop'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [x64, x64_fixed_webview2]
+        upgrade: [original, migrated]
+        include:
+          - { variant: x64, upgrade: removed }
+          - { variant: x64, upgrade: purge }
+          - { variant: x64, upgrade: disabled }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exercise old uninstaller with and without the shared migration code
+        shell: pwsh
+        env:
+          BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
+          VARIANT: ${{ matrix.variant }}
+          UPGRADE: ${{ matrix.upgrade }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:UPGRADE -eq 'original') {
+            ./scripts/tests/windows-legacy-uninstall.ps1
+          } else {
+            ./scripts/tests/nsis-upgrade-test.ps1
+            ./scripts/tests/windows-legacy-uninstall.ps1 -Driver "$env:RUNNER_TEMP\Probe.exe"
+          }
