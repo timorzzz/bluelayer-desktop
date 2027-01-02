@@ -8,6 +8,7 @@
 
 | 记录时间 | 记录编号 | 应用版本 | 改动与详细记录 |
 | --- | --- | --- | --- |
+| 2027-01-02 17:08:14 +08:00 | BL-20270102-80 | 1.0.7-beta.13 | [在 macOS 15 上并行核对两份 DMG 的服务升级](2027-01-02-desktop-beta13-macos15.md) |
 | 2027-01-02 17:01:05 +08:00 | BL-20270102-79 | 1.0.7-beta.13 | [验收 beta.13 的 macOS 安装包](2027-01-02-desktop-beta13-macos-acceptance.md) |
 | 2027-01-02 17:00:25 +08:00 | BL-20270102-78 | 1.0.7-beta.13 | [验收 beta.13 的 Windows 安装包](2027-01-02-desktop-beta13-windows-acceptance.md) |
 | 2027-01-02 16:42:23 +08:00 | BL-20270102-77 | 1.0.7-beta.13 | [验收 beta.13 的 Ubuntu 安装包](2027-01-02-desktop-beta13-ubuntu-acceptance.md) |
