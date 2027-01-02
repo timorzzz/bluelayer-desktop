@@ -7,6 +7,7 @@ import {
   WarningRounded,
 } from '@mui/icons-material'
 import { Box, Typography, alpha, useTheme } from '@mui/material'
+import { ask } from '@tauri-apps/plugin-dialog'
 import { useLockFn } from 'ahooks'
 import React, { useCallback, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -132,7 +133,10 @@ const ProxyControlSwitches = ({
   const { t } = useTranslation()
   const { enabled: tunEnabled, setTunMode, windows } = useTunMode()
   const { installServiceAndRestartCore } = useServiceInstaller()
-  const { uninstallServiceAndRestartCore } = useServiceUninstaller()
+  const isTunMode = label === t('settings.sections.system.toggles.tunMode')
+  const { uninstallServiceAndRestartCore, registered, refreshRegistration } =
+    useServiceUninstaller(windows && isTunMode)
+  const [serviceBusy, setServiceBusy] = useState(false)
   const { indicator: systemProxyIndicator, toggleSystemProxy } =
     useSystemProxyState()
   const { isServiceOk, isTunModeAvailable, mutateSystemState } =
@@ -156,30 +160,42 @@ const ProxyControlSwitches = ({
     await setTunMode(value)
   }
 
-  const onInstallService = useLockFn(async () => {
-    try {
-      await installServiceAndRestartCore()
-      await mutateSystemState()
-    } catch (err) {
-      showNotice.error(err)
-    }
-  })
+  const canUninstall = windows ? (registered ?? isServiceOk) : isServiceOk
+  const uninstallTitle = !windows
+    ? t('settings.sections.proxyControl.actions.uninstallService')
+    : canUninstall
+      ? '卸载 Bluelayer 虚拟网卡服务'
+      : registered === false
+        ? '未安装 Bluelayer 虚拟网卡服务'
+        : '尚未确认虚拟网卡服务的安装状态'
 
-  const onUninstallService = useLockFn(async () => {
+  const manageService = useLockFn(async (action: 'install' | 'uninstall') => {
+    if (action === 'uninstall' && !canUninstall) return
+    setServiceBusy(true)
     try {
-      if (tunEnabled) {
-        await handleTunToggle(false)
+      if (action === 'install') {
+        await installServiceAndRestartCore()
+      } else {
+        if (windows && !(await ask(
+          '将关闭虚拟网卡并卸载 Bluelayer 后台服务，连接可能短暂中断。以后可点击扳手重新安装。是否继续？',
+          { title: '卸载虚拟网卡服务', kind: 'warning' },
+        ))) return
+        if (tunEnabled) await handleTunToggle(false)
+        await uninstallServiceAndRestartCore()
       }
-      await uninstallServiceAndRestartCore()
-      await mutateSystemState()
     } catch (err) {
       showNotice.error(err)
+    } finally {
+      try {
+        await Promise.all([mutateSystemState(), windows && refreshRegistration()])
+      } finally {
+        setServiceBusy(false)
+      }
     }
   })
 
   const isSystemProxyMode =
     label === t('settings.sections.system.toggles.systemProxy') || !label
-  const isTunMode = label === t('settings.sections.system.toggles.tunMode')
 
   return (
     <Box sx={{ width: '100%', pr: noRightPadding ? 1 : 2 }}>
@@ -206,7 +222,7 @@ const ProxyControlSwitches = ({
             if (windows) showNotice.error('虚拟网卡切换失败', error)
             onError?.(error)
           }}
-          disabled={!windows && !isTunModeAvailable && !tunEnabled}
+          disabled={serviceBusy || (!windows && !isTunModeAvailable && !tunEnabled)}
           highlight={tunEnabled}
           extraIcons={
             <>
@@ -223,20 +239,23 @@ const ProxyControlSwitches = ({
                     )}
                     icon={BuildRounded}
                     color="primary"
-                    onClick={onInstallService}
+                    disabled={serviceBusy}
+                    onClick={() => void manageService('install')}
                     sx={{ ml: 1 }}
                   />
                 </>
               )}
-              {isServiceOk && (
+              {(windows || canUninstall) && (
                 <TooltipIcon
-                  title={t(
-                    'settings.sections.proxyControl.actions.uninstallService',
-                  )}
+                  title={uninstallTitle}
+                  aria-label={uninstallTitle}
+                  aria-disabled={!canUninstall || serviceBusy}
                   icon={DeleteForeverRounded}
                   color="secondary"
-                  onClick={onUninstallService}
-                  sx={{ ml: 1 }}
+                  onClick={canUninstall && !serviceBusy ? () => void manageService('uninstall') : undefined}
+                  sx={{ ml: 1, ...(!canUninstall || serviceBusy ? {
+                    color: 'text.disabled', cursor: 'default', '& svg': { pointerEvents: 'none' },
+                  } : {}) }}
                 />
               )}
             </>

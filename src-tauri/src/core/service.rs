@@ -809,6 +809,9 @@ impl ServiceManager {
             }
             ServiceStatus::UninstallRequired => {
                 logging!(info, Type::Service, "服务需要卸载，执行卸载流程");
+                #[cfg(windows)]
+                tokio::task::spawn_blocking(uninstall_service).await??;
+                #[cfg(not(windows))]
                 uninstall_service()?;
                 self.0 = ServiceStatus::Unavailable("Service Uninstalled".into());
             }

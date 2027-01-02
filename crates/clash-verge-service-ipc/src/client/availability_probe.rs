@@ -81,23 +81,36 @@ where
     Ok(ServiceAvailability::Ready)
 }
 
+// Settings must be able to remove a registered service even when its pipe
+// is unavailable. Query only this application's service, without elevation.
+#[cfg(windows)]
+fn open_windows_service() -> Result<Option<platform_lib::service::Service>> {
+    use platform_lib::{
+        service::ServiceAccess,
+        service_manager::{ServiceManager, ServiceManagerAccess},
+    };
+    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .context("Unable to connect to Windows SCM")?;
+    match manager.open_service("bluelayer_mihomo_service", ServiceAccess::QUERY_STATUS) {
+        Ok(service) => Ok(Some(service)),
+        Err(platform_lib::Error::Winapi(error)) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("Unable to open Bluelayer service in Windows SCM"),
+    }
+}
+
+#[cfg(windows)]
+pub async fn windows_service_registered() -> Result<bool> {
+    tokio::task::spawn_blocking(|| Ok(open_windows_service()?.is_some())).await?
+}
+
 #[cfg(windows)]
 async fn service_without_endpoint() -> Result<ServiceAvailability> {
-    // Query the local SCM with read-only rights. Never start sc.exe or request elevation.
     tokio::task::spawn_blocking(|| {
-        use platform_lib::{
-            service::ServiceAccess,
-            service_manager::{ServiceManager, ServiceManagerAccess},
-        };
-        const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
-        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .context("Unable to connect to Windows SCM")?;
-        let service = match manager.open_service("bluelayer_mihomo_service", ServiceAccess::QUERY_STATUS) {
-            Ok(service) => service,
-            Err(platform_lib::Error::Winapi(error)) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
-                return Ok(ServiceAvailability::NotInstalled);
-            }
-            Err(error) => return Err(error).context("Unable to open Bluelayer service in Windows SCM"),
+        let Some(service) = open_windows_service()? else {
+            return Ok(ServiceAvailability::NotInstalled);
         };
         let status = service
             .query_status()

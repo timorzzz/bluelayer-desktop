@@ -80,6 +80,41 @@ mod native {
     use clash_verge_logging::{Type, logging};
 
     impl CoreManager {
+        /// Keep the controller usable while Windows prompts for elevation.
+        /// Only a service-owned core needs to move to the ordinary sidecar.
+        pub(crate) async fn uninstall_windows_service(&self) -> Result<()> {
+            let _settings = crate::feat::VERGE_PATCH_LOCK.lock().await;
+            let _apply = crate::config::memory::APPLY_LOCK.lock().await;
+            let _lifecycle = self.lifecycle.lock().await;
+            let exit = Handle::global();
+            anyhow::ensure!(!exit.is_exiting(), "应用正在退出");
+            let runtime = Config::runtime().await.data_arc();
+            let config = runtime.config.as_ref().context("运行配置不可用")?;
+            anyhow::ensure!(!enabled(config), "请先关闭虚拟网卡再卸载服务");
+
+            if *self.get_running_mode() == RunningMode::Service {
+                let choices = SavedChoices::capture().await;
+                self.stop_inner().await.context("未能确认原内核已停止，已取消卸载")?;
+                if self.start_inner(Launch::Sidecar).await.is_err() {
+                    // The original service is still registered. Reuse it without
+                    // an automatic repair or a second elevation prompt.
+                    self.start_inner(Launch::TunService)
+                        .await
+                        .context("普通内核启动失败，原内核未能恢复，请重启客户端")?;
+                    SavedChoices::restore(choices).await;
+                    bail!("普通内核启动失败，已恢复原内核并取消卸载");
+                }
+                SavedChoices::restore(choices).await;
+            }
+            anyhow::ensure!(!exit.is_exiting(), "应用正在退出");
+            service::SERVICE_MANAGER
+                .lock()
+                .await
+                .handle_service_status(&service::ServiceStatus::UninstallRequired)
+                .await
+                .context("虚拟网卡服务未能卸载")
+        }
+
         pub(in crate::core::manager) async fn windows_tun_launch(&self) -> Result<Launch> {
             let mode = self.get_running_mode();
             let elevated = tauri_plugin_clash_verge_sysinfo::is_current_app_handle_admin(Handle::app_handle());
@@ -267,6 +302,7 @@ mod tests {
         }
         let missing = select_launch(&RunningMode::Sidecar, false, service::windows_tun_service_ready()).await;
         assert!(missing.is_err());
+        assert!(!clash_verge_service_ipc::windows_service_registered().await?);
         let manager = CoreManager::default();
         manager.set_running_mode(RunningMode::Sidecar);
         for name in ["bluelayer-mihomo", "bluelayer-mihomo-alpha"] {

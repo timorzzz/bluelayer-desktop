@@ -24,7 +24,26 @@ pub async fn install_service() -> CmdResult {
 
 #[tauri::command]
 pub async fn uninstall_service() -> CmdResult {
+    #[cfg(windows)]
+    {
+        let result = crate::core::CoreManager::global().uninstall_windows_service().await;
+        crate::core::handle::Handle::refresh_clash();
+        result.map_err(|err| service_diagnostics::sanitize(&format!("{err:#}")).into())
+    }
+    #[cfg(not(windows))]
     execute_service_operation_sync(ServiceStatus::UninstallRequired, "Uninstall").await
+}
+
+#[tauri::command]
+pub async fn windows_service_registered() -> CmdResult<bool> {
+    #[cfg(windows)]
+    {
+        clash_verge_service_ipc::windows_service_registered()
+            .await
+            .stringify_err()
+    }
+    #[cfg(not(windows))]
+    Ok(false)
 }
 
 #[tauri::command]

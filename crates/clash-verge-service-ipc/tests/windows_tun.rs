@@ -14,6 +14,18 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+// The Windows recovery job runs this before and after explicit removal.
+#[tokio::test]
+async fn settings_service_registration() -> Result<()> {
+    let Ok(expected) = env::var("BLUELAYER_EXPECT_REGISTRATION") else {
+        return Ok(());
+    };
+    let registered = clash_verge_service_ipc::windows_service_registered().await?;
+    assert_eq!(registered, expected.parse::<bool>()?);
+    assert_ne!(probe_availability().await?, ServiceAvailability::Ready);
+    Ok(())
+}
+
 #[tokio::test]
 async fn packaged_daemon_runs_both_tun_cores() -> Result<()> {
     if env::var("BLUELAYER_TUN_TEST_RUNNER").as_deref() != Ok("github-hosted")
@@ -57,6 +69,7 @@ async fn packaged_daemon_runs_both_tun_cores() -> Result<()> {
         .await
         .context("Service did not become ready")?;
         if child.is_none() {
+            assert!(clash_verge_service_ipc::windows_service_registered().await?);
             use platform_lib::{
                 service::{ServiceAccess, ServiceState},
                 service_manager::{ServiceManager, ServiceManagerAccess},

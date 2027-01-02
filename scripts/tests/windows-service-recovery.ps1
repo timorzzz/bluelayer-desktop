@@ -97,6 +97,7 @@ foreach ($file in @("$build\$binary", "$build\$installer", "$build\$uninstaller"
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing test input: $file" }
 }
 
+$previousRegistration = $env:BLUELAYER_EXPECT_REGISTRATION
 $previousRoot = $env:BLUELAYER_INSTALLED_ROOT
 Push-Location -LiteralPath $repo
 try {
@@ -140,8 +141,16 @@ try {
     Invoke-DesktopServiceUpgrade
     Assert-RecoveryService 'repair old service path' "$target\$binary"
 
+    # Settings must keep offering removal even when the service has no IPC endpoint.
+    Stop-Service -Name $name
+    $env:BLUELAYER_EXPECT_REGISTRATION = 'true'
+    cargo test --locked -p clash_verge_service_ipc --features client --test windows_tun -- settings_service_registration --exact
+    if ($LASTEXITCODE -ne 0) { throw 'Stopped service was not detected by Settings' }
     Invoke-RecoveryHelper "$target\$uninstaller"
     Assert-RecoveryService 'explicit service removal'
+    $env:BLUELAYER_EXPECT_REGISTRATION = 'false'
+    cargo test --locked -p clash_verge_service_ipc --features client --test windows_tun -- settings_service_registration --exact
+    if ($LASTEXITCODE -ne 0) { throw 'Removed service still detected by Settings' }
     if ((Get-RecoveryMarker) -ne 0) { throw 'Explicit removal did not record an opt-out' }
     Invoke-DesktopServiceUpgrade
     Assert-RecoveryService 'explicit opt-out despite verified old files'
@@ -152,6 +161,7 @@ try {
     Invoke-DesktopServiceUpgrade
     Assert-RecoveryService 'no restoration after purge'
 } finally {
+    $env:BLUELAYER_EXPECT_REGISTRATION = $previousRegistration
     $env:BLUELAYER_INSTALLED_ROOT = $previousRoot
     Pop-Location
     $service = Get-RecoveryService

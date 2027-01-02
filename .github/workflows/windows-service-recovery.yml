@@ -1,7 +1,7 @@
 name: Verify Windows service recovery
 on:
   push:
-    branches: [development/desktop-1.0.7-beta.11-service]
+    branches: [development/desktop-1.0.7-beta.11-service, development/windows-tun-uninstall]
   workflow_dispatch:
 permissions:
   contents: read
@@ -80,7 +80,8 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           pnpm install --frozen-lockfile
-          node --test scripts/tests/windows-installer-recovery.test.mjs
+          node --test scripts/tests/windows-installer-recovery.test.mjs scripts/tests/tun-permissions.test.mjs
+          pnpm run typecheck
           bash scripts/prepare-beta6-tests.sh
       - uses: actions/cache/restore@v4
         id: rust_cache

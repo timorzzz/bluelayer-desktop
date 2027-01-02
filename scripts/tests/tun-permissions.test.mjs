@@ -19,21 +19,36 @@ function compile(fileName) {
 }
 
 const hook = compile("hooks/use-tun-mode.ts");
+const uninstaller = compile("hooks/use-service-uninstaller.ts");
 const home = compile("pages/home.tsx");
 const settings = compile("components/shared/proxy-control-switches.tsx");
 
-async function toggle(page, { enabled = false, available = false, failure, platform = "windows" } = {}) {
+async function toggle(page, {
+	enabled = false, available = false, failure, platform = "windows",
+	remove = false, registered, ready = false, confirm = true, refusal,
+} = {}) {
 	const calls = [];
 	const notices = [];
 	const runtime = { tun: { enable: enabled } };
 	const notice = (...args) => notices.push(args.map((arg) => arg?.message ?? arg).join(" "));
 	const empty = () => null;
 	const container = ({ children }) => children;
-	let control;
+	let control, trash;
+	const systemState = {
+		isTunModeAvailable: available, isServiceOk: ready,
+		mutateSystemState: async () => { calls.push("refresh"); },
+	};
 	const modules = {
 		react, "react/jsx-runtime": jsx, ahooks: { useLockFn },
 		"react-i18next": { useTranslation: () => ({ t: (key) => key }) },
-		"@mui/icons-material": new Proxy({}, { get: () => empty }),
+		"@mui/icons-material": new Proxy({}, { get: (_, name) => name === "DeleteForeverRounded" ? name : empty }),
+		"@tauri-apps/plugin-dialog": { ask: async () => { calls.push("confirm"); return confirm; } },
+		"@tanstack/react-query": {
+			useQuery: ({ enabled: active }) => ({
+				data: active ? registered : undefined,
+				refetch: async () => { calls.push("rescan"); },
+			}),
+		},
 		"@mui/material": {
 			Box: (props) => {
 				if (props.children === "虚拟网卡") control = props;
@@ -42,15 +57,18 @@ async function toggle(page, { enabled = false, available = false, failure, platf
 			Button: empty, IconButton: empty, Stack: container, Tooltip: empty, Typography: empty,
 			alpha: empty, useTheme: () => ({ palette: { success: { main: "#008800" } } }),
 		},
-		"@/components/base": { BasePage: container, TooltipIcon: empty, Switch: (props) => { control = props; return null; } },
+		"@/components/base": { BasePage: container, TooltipIcon: (props) => {
+			if (props.icon === "DeleteForeverRounded") trash = props;
+			return null;
+		}, Switch: (props) => { control = props; return null; } },
 		"@/components/setting/mods/sysproxy-viewer": { SysproxyViewer: empty },
 		"@/components/setting/mods/tun-viewer": { TunViewer: empty },
 		"@/hooks/use-home-routes": { useHomeRoutes: () => ({ routeOptions: [], groupOptions: [] }) },
 		"@/hooks/use-traffic-data": { useTrafficData: () => ({ response: {} }) },
 		"@/hooks/use-system-proxy-state": { useSystemProxyState: () => ({}) },
-		"@/hooks/use-system-state": { useSystemState: () => ({ isTunModeAvailable: available }) },
+		"@/hooks/use-system-state": { useSystemState: () => systemState },
+		"./use-system-state": { useSystemState: () => systemState },
 		"@/hooks/use-service-installer": { useServiceInstaller: () => ({ installServiceAndRestartCore: () => calls.push("install") }) },
-		"@/hooks/use-service-uninstaller": { useServiceUninstaller: () => ({}) },
 		"@/hooks/use-verge": {
 			useVerge: () => ({
 				verge: { enable_tun_mode: enabled, enable_system_proxy: true },
@@ -62,9 +80,16 @@ async function toggle(page, { enabled = false, available = false, failure, platf
 			}),
 		},
 		"@/providers/app-data-context": { useAppData: () => ({ clashConfig: runtime, refreshClashConfig: async () => ({ data: runtime }) }) },
-		"@/services/api": {}, "@/services/cmds": {}, "@/services/bluelayer": { useBluelayerState: () => ({}) },
+		"@/services/api": {}, "@/services/cmds": {
+			stopCore: async () => { calls.push("stop"); },
+			restartCore: async () => { calls.push("restart"); },
+			uninstallService: async () => {
+				calls.push("uninstall");
+				if (refusal) throw refusal;
+			},
+		}, "@/services/bluelayer": { useBluelayerState: () => ({}) },
 		"@/services/query-client": { queryClient: { invalidateQueries: async () => {} } },
-		"@/services/notice-service": { showNotice: { info: notice, error: notice } },
+		"@/services/notice-service": { showNotice: { info: notice, error: notice, success: notice } },
 		"@/utils/get-system": { __esModule: true, default: () => platform },
 		"@/utils/home-route-group": { formatHomeGroupName: () => "" },
 	};
@@ -74,7 +99,14 @@ async function toggle(page, { enabled = false, available = false, failure, platf
 		return exports;
 	}
 	modules["@/hooks/use-tun-mode"] = load(hook);
+	modules["@/hooks/use-service-uninstaller"] = load(uninstaller);
 	renderToStaticMarkup(jsx.jsx(load(page).default, { label: "settings.sections.system.toggles.tunMode" }));
+	if (remove) {
+		trash?.onClick?.();
+		trash?.onClick?.(); // A double click must not submit the operation twice.
+		await setImmediate();
+		return { calls, notices, trash };
+	}
 	if (!control.disabled) {
 		if (page === home) control.onClick();
 		else control.onChange({}, !enabled);
@@ -110,3 +142,48 @@ test("non-Windows settings still disables the switch when TUN is unavailable", a
 	assert.equal(result.disabled, true);
 	assert.deepEqual(result.calls, []);
 });
+
+test("Windows can remove a registered service even without an IPC listener", async () => {
+	const { calls, notices, trash } = await toggle(settings, { remove: true, registered: true });
+	assert.match(trash.title, /卸载.*虚拟网卡服务/);
+	assert.deepEqual(calls, ["confirm", "uninstall", "refresh", "rescan"]);
+	assert.ok(notices.some(text => text.endsWith("uninstallSuccess")));
+});
+
+test("Windows closes active TUN before a single native handover, preserving the system proxy", async () => {
+	const { calls } = await toggle(settings, { remove: true, enabled: true, ready: true, registered: true, available: true });
+	assert.deepEqual(calls, ["confirm", { enable_tun_mode: false }, "uninstall", "refresh", "rescan"]);
+});
+
+test("Windows without service explains the inactive icon even for administrators", async () => {
+	for (const available of [false, true]) {
+		const { calls, trash } = await toggle(settings, { remove: true, registered: false, available });
+		assert.equal(trash["aria-disabled"], true);
+		assert.match(trash.title, /未安装/);
+		assert.deepEqual(calls, []);
+	}
+});
+
+test("Windows cancellation leaves TUN and service untouched", async () => {
+	const { calls } = await toggle(settings, { remove: true, registered: true, confirm: false, enabled: true });
+	assert.deepEqual(calls, ["confirm", "refresh", "rescan"]);
+});
+
+test("Windows aborts on disable failure and never reports a refused uninstall as successful", async () => {
+	for (const error of [{ failure: "关闭失败" }, { refusal: "取消授权" }]) {
+		const { calls, notices } = await toggle(settings, { remove: true, registered: true, enabled: true, ...error });
+		assert.equal(calls.includes("uninstall"), !!error.refusal);
+		assert.deepEqual(calls.slice(-2), ["refresh", "rescan"]);
+		assert.equal(notices.filter(text => text === (error.failure || error.refusal)).length, 1);
+		assert.ok(!notices.some(text => text.endsWith("Success")));
+	}
+});
+
+for (const platform of ["linux", "macos"]) {
+	test(platform + " retains its existing service visibility and stop/remove/restart sequence", async () => {
+		assert.equal((await toggle(settings, { remove: true, platform })).trash, undefined);
+		const { calls } = await toggle(settings, { remove: true, platform, ready: true, available: true });
+		assert.deepEqual(calls.slice(0, 3), ["stop", "uninstall", "restart"]);
+		assert.ok(!calls.includes("rescan"));
+	});
+}

@@ -20,6 +20,8 @@ mod availability_probe;
 pub(crate) use availability_probe::probe_at;
 #[cfg(unix)]
 pub use availability_probe::service_without_endpoint;
+#[cfg(windows)]
+pub use availability_probe::windows_service_registered;
 pub use availability_probe::{ServiceAvailability, probe_availability};
 
 static CLIENT_CONFIG: Lazy<Arc<RwLock<Option<IpcConfig>>>> = Lazy::new(|| Arc::new(RwLock::new(None)));
