@@ -1,0 +1,56 @@
+name: Test packaged Ubuntu installers for Bluelayer 1.0.7-beta.13
+on:
+  push:
+    branches: [packaging/desktop-1.0.7-beta.13]
+    paths: ['.github/workflows/ubuntu-acceptance-beta13.yml']
+permissions:
+  actions: read
+  contents: read
+env:
+  GH_REPO: ${{ github.repository }}
+  BUILD_COMMIT: 1e1d004c1a1a8e1aa3b730524eec6345acb5ef3d
+  RUN: '53272427614'
+jobs:
+  unix:
+    name: Verify ${{ matrix.artifact }} (${{ matrix.scenario }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-22.04, artifact: Bluelayer-ubuntu-amd64, filename: Bluelayer_1.0.7-beta.13-1ubuntu22.04.1_amd64.deb, scenario: lifecycle}
+          - {runner: ubuntu-22.04, artifact: Bluelayer-ubuntu-amd64, filename: Bluelayer_1.0.7-beta.13-1ubuntu22.04.1_amd64.deb, scenario: active}
+          - {runner: ubuntu-22.04, artifact: Bluelayer-ubuntu-amd64, filename: Bluelayer_1.0.7-beta.13-1ubuntu22.04.1_amd64.deb, scenario: inactive}
+          - {runner: ubuntu-22.04, artifact: Bluelayer-ubuntu-amd64, filename: Bluelayer_1.0.7-beta.13-1ubuntu22.04.1_amd64.deb, scenario: optout}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify installation inputs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$RUN" | jq -e --arg commit "$BUILD_COMMIT" '(.head_sha==$commit) and (.head_branch=="packaging/desktop-1.0.7-beta.13") and (.path==".github/workflows/desktop-beta13.yml")'
+          gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100" | jq -e '[.jobs[] | select(.name=="Build with Jammy glibc and check all ELF binaries" and .conclusion=="success")] | length==1'
+          gh run download "$RUN" -n "${{ matrix.artifact }}" -D packages
+          name="${{ matrix.filename }}"
+          digest=$(awk -v name="$name" '$2==name { print $1 }' packages/SHA256.txt)
+          [[ $digest =~ ^[0-9a-f]{64}$ ]]
+          (cd packages && printf '%s  %s\n' "$digest" "$name" | shasum -a 256 -c -)
+          echo "PACKAGE_DIGEST=$digest" >> "$GITHUB_ENV"
+          if [[ "${{ matrix.scenario }}" != lifecycle ]]; then
+            before=${name/beta.13/beta.12}
+            old=$(awk -v name="$before" '$2==name { print $1 }' docs/SHA256SUMS-1.0.7-beta.12.txt)
+            [[ $old =~ ^[0-9a-f]{64}$ ]]
+            gh release download v1.0.7-beta.12 -p "$before" -D packages
+            (cd packages && printf '%s  %s\n' "$old" "$before" | shasum -a 256 -c -)
+          fi
+      - name: Verify the shipped service with the native service manager
+        shell: bash
+        env:
+          BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
+          TEST_SCENARIO: ${{ matrix.scenario }}
+        run: bash packaging/beta13/unix-check.sh "$PWD/packages/${{ matrix.filename }}"
