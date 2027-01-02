@@ -1,0 +1,125 @@
+name: Verify and publish Bluelayer 1.0.7-beta.12
+on:
+  push:
+    branches: [packaging/desktop-1.0.7-beta.12]
+    paths: ['.github/workflows/publish-beta12.yml']
+permissions:
+  actions: read
+  contents: read
+env:
+  SOURCE: 82288a3eb387c045db7a18af9d32ca4857d1bd3c
+  RELEASE_TAG: v1.0.7-beta.12
+  GH_REPO: ${{ github.repository }}
+  BUILD_COMMIT: 3ad8ba3163d4f975946ce1b447d0cc654d0cd7cf
+  RUN: '53265303330'
+  TEST_COMMIT: 95a314676e59cad2d4a1743939c3d54da4638df1
+  WINDOWS_CHECK: '53267718360'
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check source identity and all five package hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = timorzzz/bluelayer-desktop
+          test "$(node -p 'require("./package.json").version')" = 1.0.7-beta.12
+          gh api "repos/$GH_REPO" --jq .private | grep -qx false
+          gh api "repos/$GH_REPO/actions/runs/$RUN" | jq -e --arg commit "$BUILD_COMMIT" '(.head_sha==$commit) and (.conclusion=="success") and (.status=="completed") and (.head_branch=="packaging/desktop-1.0.7-beta.12") and (.path==".github/workflows/desktop-beta12.yml")'
+          gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100" | jq -e '
+            (.jobs | length == 5) and
+            ([.jobs[] | select(.conclusion=="success") | .name] | sort) ==
+            (["Windows x64 standard and fixed WebView2","DMG on x86_64","DMG on arm64","Build with Jammy glibc and check all ELF binaries","Install exact artifact and launch desktop on Ubuntu 22.04"] | sort)'
+          gh api "repos/$GH_REPO/actions/runs/$WINDOWS_CHECK" | jq -e --arg commit "$TEST_COMMIT" '(.head_sha==$commit) and (.conclusion=="success") and (.status=="completed") and (.head_branch=="packaging/desktop-1.0.7-beta.12") and (.path==".github/workflows/windows-acceptance-beta12.yml")'
+          gh api "repos/$GH_REPO/actions/runs/$WINDOWS_CHECK/jobs?per_page=100" | jq -e '
+            (.jobs | length == 3) and
+            ([.jobs[] | select(.conclusion=="success") | .name] | sort) ==
+            (["Verify standard Windows setup and system WebView2","Recover installed service and test both cores (Bluelayer-windows-x64)","Recover installed service and test both cores (Bluelayer-windows-webview2)"] | sort)'
+          test "$(git show "$TEST_COMMIT":.github/workflows/windows-acceptance-beta12.yml | awk '/^  RUN:/{print $2}')" = "'$RUN'"
+          test "$(git show "$TEST_COMMIT":.github/workflows/windows-acceptance-beta12.yml | awk '/^  BUILD_COMMIT:/{print $2}')" = "$BUILD_COMMIT"
+          git merge-base --is-ancestor "$BUILD_COMMIT" "$TEST_COMMIT"
+          git merge-base --is-ancestor "$SOURCE" "$BUILD_COMMIT"
+          git diff --exit-code "$SOURCE" "$BUILD_COMMIT" -- . ':(exclude)docs/change-records/**' ':(exclude)packaging/beta12/**' ':(exclude).github/workflows/desktop-beta12.yml'
+          git diff --exit-code "$BUILD_COMMIT" "$TEST_COMMIT" -- . ':(exclude)docs/change-records/**' ':(exclude).github/workflows/windows-acceptance-beta12.yml' ':(exclude)packaging/beta12/reinstall.ps1'
+          git diff --exit-code "$TEST_COMMIT" HEAD -- . ':(exclude)docs/change-records/**' ':(exclude).github/workflows/publish-beta12.yml'
+          mkdir upload
+          fetch_package() {
+            local run=$1 artifact=$2 name=$3 manifest=$4
+            local source
+            source=$(gh api "repos/$GH_REPO/actions/runs/$run" --jq .head_sha)
+            git diff --exit-code "$SOURCE" "$source" -- src src-tauri crates scripts Cargo.lock Cargo.toml package.json pnpm-lock.yaml
+            gh run download "$run" -n "$artifact" -D "incoming/$artifact"
+            (
+              cd "incoming/$artifact"
+              test -s "$name"
+              test "$(awk 'END {print NR}' "$manifest")" -eq 1
+              hash=$(awk 'NR==1{print tolower($1)}' "$manifest")
+              printf '%s  %s\n' "$hash" "$name" | sha256sum -c -
+            )
+            cp "incoming/$artifact/$name" upload/
+          }
+          fetch_package "$RUN" Bluelayer-windows-x64 Bluelayer_1.0.7-beta.12_x64-setup.exe SHA256.txt
+          fixed=Bluelayer_1.0.7-beta.12_x64_fixed_webview2-setup.exe
+          fetch_package "$RUN" Bluelayer-windows-webview2 "$fixed" "$fixed.sha256"
+          fetch_package "$RUN" Bluelayer-macos-arm64 Bluelayer_1.0.7-beta.12_arm64.dmg SHA256.txt
+          fetch_package "$RUN" Bluelayer-macos-x86_64 Bluelayer_1.0.7-beta.12_x86_64.dmg SHA256.txt
+          fetch_package "$RUN" Bluelayer-ubuntu-amd64 Bluelayer_1.0.7-beta.12-1ubuntu22.04.1_amd64.deb SHA256.txt
+          test "$(dpkg-deb -f upload/*.deb Version)" = '1.0.7-beta.12-1ubuntu22.04.1'
+          test "$(find upload -maxdepth 1 -type f | wc -l)" -eq 5
+          (cd upload && sha256sum *.deb *.exe *.dmg | tee SHA256SUMS-1.0.7-beta.12.txt)
+      - name: Publish the test release and verify each public download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat >description.md <<'NOTES'
+          ## Bluelayer 桌面版 1.0.7-beta.12
+
+          本版用于真机测试。升级前请从托盘完全退出旧版。安装包保留在各自的版本页面。
+
+          ### 本次更新
+
+          - Windows、macOS 和 Ubuntu 首页测速分别请求 Cloudflare 和 Google 的 HTTPS 204 地址。首次两次中有失败时只补测一次，保留通过校验的最低延迟。普通网页、重定向和错误页不计入有效结果。
+          - 测速最多同时处理 10 条线路，等待加载动画不占用并发。刷新后测新列表，换组和退出登录会丢弃过期结果。无法确定归属的同名提供商线路仍可选择，延迟显示 `--`。
+          - Windows 设置页在虚拟网卡旁提供卸载图标，可移除 Bluelayer 后台服务。服务已停止时也能卸载，未安装时图标置灰。保留系统共享的 Wintun 驱动。
+
+          ### 选择安装包
+
+          - Windows x64 两个版本任选其一。普通版使用系统 WebView2，缺少运行时可能需要联网。文件名含 `fixed_webview2` 的版本内置 Microsoft WebView2 133.0.3065.92 x64。
+          - macOS 的 Apple 芯片选择 `arm64.dmg`，Intel 选择 `x86_64.dmg`。两份 DMG 均使用本地测试签名，未经 Apple 公证。
+          - Ubuntu 22.04 及以上的 amd64 系统可在下载目录运行 `sudo apt install ./Bluelayer_1.0.7-beta.12-1ubuntu22.04.1_amd64.deb`。
+
+          ### 建议测试
+
+          先点击首页闪电测试当前分组，再点击刷新同步订阅并测速。测速中切换分组，检查是否出现上一组的结果。Windows 用户也可以在设置页核对虚拟网卡服务的卸载和重新安装。
+
+          五份安装包的校验值见 `SHA256SUMS-1.0.7-beta.12.txt`。
+          NOTES
+          ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG" || { echo "Existing tag, refusing replacement"; exit 1; }
+          gh release create "$RELEASE_TAG" --target "$SOURCE" --title 'Bluelayer 1.0.7-beta.12' --prerelease --latest=false --notes-file description.md upload/*
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" > release.json
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$SOURCE"
+          mkdir downloaded
+          for path in upload/*; do
+            name="${path##*/}"
+            url=$(jq -er --arg n "$name" '.assets[] | select(.name==$n) | .browser_download_url' release.json)
+            test "$url" = "https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/$name"
+            curl --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors --fail --location --silent --show-error -o "downloaded/$name" "$url"
+          done
+          cmp upload/SHA256SUMS-1.0.7-beta.12.txt downloaded/SHA256SUMS-1.0.7-beta.12.txt
+          (cd downloaded && sha256sum -c SHA256SUMS-1.0.7-beta.12.txt)
+          jq -e '(.draft==false) and .prerelease and (.assets | length==6)' release.json
+          for path in upload/*; do
+            digest="sha256:$(sha256sum "$path" | cut -d' ' -f1)"
+            jq -ce --arg n "${path##*/}" --arg d "$digest" '.assets[] | select(.name==$n and .state=="uploaded" and (.digest==null or .digest==$d)) | {name,size,digest:$d,url:.browser_download_url}' release.json
+          done
+          jq -r .html_url release.json
