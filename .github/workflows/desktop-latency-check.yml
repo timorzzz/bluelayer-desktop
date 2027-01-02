@@ -1,0 +1,62 @@
+name: Check desktop delay API on released cores
+on:
+  push:
+    branches: [development/desktop-latency-check]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2022, file: Bluelayer_1.0.7-beta.11_x64-setup.exe }
+          - { runner: windows-2022, file: Bluelayer_1.0.7-beta.11_x64_fixed_webview2-setup.exe }
+          - { runner: ubuntu-22.04, file: Bluelayer_1.0.7-beta.11-1ubuntu22.04.1_amd64.deb }
+          - { runner: macos-15, file: Bluelayer_1.0.7-beta.11_arm64.dmg }
+          - { runner: macos-15-intel, file: Bluelayer_1.0.7-beta.11_x86_64.dmg }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+      - name: Verify SHA-256 before extraction
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILE: ${{ matrix.file }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release download v1.0.7-beta.11 -p "$FILE"
+          node -e '
+            const fs = require("node:fs")
+            const file = process.env.FILE
+            const hash = require("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex")
+            require("node:assert/strict").ok(fs.readFileSync("docs/SHA256SUMS-1.0.7-beta.11.txt","utf8").split(/\r?\n/).includes(hash+"  "+file))
+          '
+      - name: Exercise local delay API without any subscription
+        shell: bash
+        env:
+          FILE: ${{ matrix.file }}
+        run: |
+          set -euo pipefail
+          mkdir cores
+          case "$FILE" in
+            *.exe) 7z x -y -ocores "$FILE" bluelayer-mihomo.exe bluelayer-mihomo-alpha.exe ;;
+            *.dmg)
+              mount=$(mktemp -d)
+              hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$FILE"
+              trap 'hdiutil detach "$mount"' EXIT
+              cp "$mount/Bluelayer.app/Contents/MacOS/"bluelayer-mihomo{,-alpha} cores/
+              ;;
+            *.deb)
+              dpkg-deb -x "$FILE" original
+              cp original/usr/bin/bluelayer-mihomo{,-alpha} cores/
+              ;;
+          esac
+          node scripts/tests/desktop-latency-probe.mjs
