@@ -1,0 +1,152 @@
+name: Verify and publish Bluelayer 1.0.7-beta.13
+on:
+  push:
+    branches: [packaging/desktop-1.0.7-beta.13]
+    paths: ['.github/workflows/publish-beta13.yml']
+permissions:
+  actions: read
+  contents: read
+env:
+  SOURCE: 370bcfabc81152a9b0551f649fb627fa5f0b6bc4
+  RELEASE_TAG: v1.0.7-beta.13
+  GH_REPO: ${{ github.repository }}
+  BUILD_COMMIT: 1e1d004c1a1a8e1aa3b730524eec6345acb5ef3d
+  RUN: '53272427614'
+  TEST_COMMIT: c9570705522c2a02d40b099d93069c42059cb9be
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check source identity and all five package hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = timorzzz/bluelayer-desktop
+          test "$(node -p 'require("./package.json").version')" = 1.0.7-beta.13
+          gh api "repos/$GH_REPO" --jq .private | grep -qx false
+          gh api "repos/$GH_REPO/actions/runs/$RUN" | jq -e --arg commit "$BUILD_COMMIT" '(.head_sha==$commit) and (.conclusion=="success") and (.status=="completed") and (.head_branch=="packaging/desktop-1.0.7-beta.13") and (.path==".github/workflows/desktop-beta13.yml")'
+          gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100" | jq -e '
+            (.jobs | length == 5) and
+            ([.jobs[] | select(.conclusion=="success") | .name] | sort) ==
+            (["Windows x64 standard and fixed WebView2","DMG on x86_64","DMG on arm64","Build with Jammy glibc and check all ELF binaries","Install exact artifact and launch desktop on Ubuntu 22.04"] | sort)'
+          check_installed() {
+            local id=$1 commit=$2 workflow=$3 names=$4
+            gh api "repos/$GH_REPO/actions/runs/$id" | jq -e --arg commit "$commit" --arg path "$workflow" '(.head_sha==$commit) and (.conclusion=="success") and (.status=="completed") and (.head_branch=="packaging/desktop-1.0.7-beta.13") and (.path==$path)'
+            gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" | jq -e --argjson names "$names" '([.jobs[].name] | sort) == ($names | sort) and all(.jobs[]; .conclusion=="success")'
+            test "$(git show "$commit:$workflow" | awk '/^  RUN:/{print $2}')" = "'$RUN'"
+            test "$(git show "$commit:$workflow" | awk '/^  BUILD_COMMIT:/{print $2}')" = "$BUILD_COMMIT"
+            git merge-base --is-ancestor "$BUILD_COMMIT" "$commit"
+            git merge-base --is-ancestor "$commit" "$TEST_COMMIT"
+            if [[ $workflow == .github/workflows/macos-acceptance-beta13.yml ]]; then
+              # The parallel macOS 15 follow-up only changed the arm64 runner label.
+              diff -u <(git show "$commit:$workflow" | sed "s/runner: macos-26,/runner: macos-15,/") <(git show "$TEST_COMMIT:$workflow")
+            else
+              git diff --exit-code "$commit" "$TEST_COMMIT" -- "$workflow"
+            fi
+            case "$workflow" in
+              *windows-*) git diff --exit-code "$commit" "$TEST_COMMIT" -- packaging/beta13/{upgrade,reinstall}.ps1 ;;
+              *) git diff --exit-code "$commit" "$TEST_COMMIT" -- packaging/beta13/unix-check.sh ;;
+            esac
+          }
+          check_installed 53273764430 11cdfb5013a4cee49c2520853de3b61a40ff5717 .github/workflows/ubuntu-acceptance-beta13.yml '["Verify Bluelayer-ubuntu-amd64 (lifecycle)","Verify Bluelayer-ubuntu-amd64 (active)","Verify Bluelayer-ubuntu-amd64 (inactive)","Verify Bluelayer-ubuntu-amd64 (optout)"]'
+          check_installed 53275557656 c91057e93c022382ab98e9b85d7c01868934d1f2 .github/workflows/windows-acceptance-beta13.yml '["Recover installed service and test both cores (Bluelayer-windows-x64)","Recover installed service and test both cores (Bluelayer-windows-webview2)","Verify standard Windows setup and system WebView2","Upgrade beta.10 to beta.13 (Bluelayer-windows-x64)","Upgrade beta.10 to beta.13 (Bluelayer-windows-webview2)","Upgrade beta.12 to beta.13 (Bluelayer-windows-x64)","Upgrade beta.12 to beta.13 (Bluelayer-windows-webview2)"]'
+          check_installed 53275634829 e6216244fe07d58df890920924cf3548f25da0df .github/workflows/macos-acceptance-beta13.yml '["Verify Bluelayer-macos-arm64 (upgrade)","Verify Bluelayer-macos-x86_64 (upgrade)"]'
+          git merge-base --is-ancestor "$BUILD_COMMIT" "$TEST_COMMIT"
+          git merge-base --is-ancestor "$SOURCE" "$BUILD_COMMIT"
+          git diff --exit-code "$SOURCE" "$BUILD_COMMIT" -- . ':(exclude)docs/change-records/**' ':(exclude)packaging/beta13/**' ':(exclude).github/workflows/desktop-beta13.yml'
+          git diff --exit-code "$BUILD_COMMIT" "$TEST_COMMIT" -- . ':(exclude)docs/change-records/**' ':(exclude).github/workflows/ubuntu-acceptance-beta13.yml' ':(exclude).github/workflows/windows-acceptance-beta13.yml' ':(exclude).github/workflows/macos-acceptance-beta13.yml' ':(exclude)packaging/beta13/reinstall.ps1' ':(exclude)packaging/beta13/upgrade.ps1' ':(exclude)packaging/beta13/unix-check.sh'
+          git diff --exit-code "$TEST_COMMIT" HEAD -- . ':(exclude)docs/change-records/**' ':(exclude).github/workflows/publish-beta13.yml'
+          mkdir upload
+          fetch_package() {
+            local run=$1 artifact=$2 name=$3 manifest=$4
+            local source
+            source=$(gh api "repos/$GH_REPO/actions/runs/$run" --jq .head_sha)
+            git diff --exit-code "$SOURCE" "$source" -- src src-tauri crates scripts Cargo.lock Cargo.toml package.json pnpm-lock.yaml
+            gh run download "$run" -n "$artifact" -D "incoming/$artifact"
+            (
+              cd "incoming/$artifact"
+              test -s "$name"
+              test "$(awk 'END {print NR}' "$manifest")" -eq 1
+              hash=$(awk 'NR==1{print tolower($1)}' "$manifest")
+              printf '%s  %s\n' "$hash" "$name" | sha256sum -c -
+            )
+            cp "incoming/$artifact/$name" upload/
+          }
+          fetch_package "$RUN" Bluelayer-windows-x64 Bluelayer_1.0.7-beta.13_x64-setup.exe SHA256.txt
+          fixed=Bluelayer_1.0.7-beta.13_x64_fixed_webview2-setup.exe
+          fetch_package "$RUN" Bluelayer-windows-webview2 "$fixed" "$fixed.sha256"
+          fetch_package "$RUN" Bluelayer-macos-arm64 Bluelayer_1.0.7-beta.13_arm64.dmg SHA256.txt
+          fetch_package "$RUN" Bluelayer-macos-x86_64 Bluelayer_1.0.7-beta.13_x86_64.dmg SHA256.txt
+          fetch_package "$RUN" Bluelayer-ubuntu-amd64 Bluelayer_1.0.7-beta.13-1ubuntu22.04.1_amd64.deb SHA256.txt
+          test "$(dpkg-deb -f upload/*.deb Version)" = '1.0.7-beta.13-1ubuntu22.04.1'
+          test "$(find upload -maxdepth 1 -type f | wc -l)" -eq 5
+          (cd upload && sha256sum *.deb *.exe *.dmg | tee SHA256SUMS-1.0.7-beta.13.txt)
+      - name: Publish the test release and verify each public download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat >description.md <<'NOTES'
+          ## Bluelayer 桌面版 1.0.7-beta.13
+
+          本版用于真机测试。请先从托盘或菜单栏完全退出旧版，保留原来的用户数据。
+
+          ### 虚拟网卡后台服务
+
+          - Windows 修复服务在卸载完成前误报失败的问题。覆盖升级时保留原有的服务选择，主动卸载后不会自动装回。卸载只移除 Bluelayer 后台服务，保留共享的 Wintun 驱动。
+          - 若旧版本已经丢失服务注册，或上次卸载已经成功，设置页卸载图标会置灰。可点击虚拟网卡旁的扳手安装服务，完成后再测试卸载和重装。以管理员身份直接运行内核时，开关可用也可能没有后台服务。
+          - macOS 和 Ubuntu 现在会单独检查服务注册。即使服务已停，也能从设置中卸载。卸载助手核对最终状态，避免重复删除误报。独立运行的内核无需随后台服务停止。
+          - Ubuntu 新包区分升级与移除。旧包升级时会先执行旧卸载脚本，首次升级可按下方步骤保留服务。
+
+          ### 安装包选择
+
+          - Windows x64 两个版本任选其一。普通版使用系统 WebView2，缺少运行时可能需要联网。文件名含 `fixed_webview2` 的版本内置 WebView2 133.0.3065.92 x64。
+          - macOS 的 Apple 芯片选择 `arm64.dmg`，Intel 选择 `x86_64.dmg`。两份 DMG 均使用本地测试签名，未经 Apple 公证。
+          - Ubuntu 22.04 及以上 amd64 全新安装可在下载目录运行 `sudo apt install ./Bluelayer_1.0.7-beta.13-1ubuntu22.04.1_amd64.deb`。已用这个方式从旧版直接覆盖且服务消失的用户，可点设置里的扳手重装服务。
+
+          ### Ubuntu 从 beta.12 或更早版本保留服务升级
+
+          下载 DEB 后，在该目录以桌面用户执行以下命令。脚本校验安装包后调用 apt。只对原先已启用的服务执行恢复，保留其运行或停止状态。未安装和已禁用的服务不会主动启用。
+
+          ```bash
+          (
+            set -e
+            curl -fsSL https://raw.githubusercontent.com/timorzzz/bluelayer-desktop/370bcfabc81152a9b0551f649fb627fa5f0b6bc4/packaging/ubuntu/upgrade.sh -o bluelayer-upgrade-beta13.sh
+            echo 'e6448ee67261201150dbda5039f8b26f800d914a6b0949c3b2fbd52aa4053a8a  bluelayer-upgrade-beta13.sh' | sha256sum -c -
+            bash bluelayer-upgrade-beta13.sh ./Bluelayer_1.0.7-beta.13-1ubuntu22.04.1_amd64.deb DEB_SHA256_HERE
+          )
+          ```
+
+          五份安装包的校验值见 `SHA256SUMS-1.0.7-beta.13.txt`。
+          NOTES
+          deb_hash=$(sha256sum upload/*.deb | cut -d" " -f1)
+          test "$(sha256sum packaging/ubuntu/upgrade.sh | cut -d" " -f1)" = e6448ee67261201150dbda5039f8b26f800d914a6b0949c3b2fbd52aa4053a8a
+          sed -i "s/DEB_SHA256_HERE/$deb_hash/" description.md
+          ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG" || { echo "Existing tag, refusing replacement"; exit 1; }
+          gh release create "$RELEASE_TAG" --target "$SOURCE" --title 'Bluelayer 1.0.7-beta.13' --prerelease --latest=false --notes-file description.md upload/*
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" > release.json
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$SOURCE"
+          mkdir downloaded
+          for path in upload/*; do
+            name="${path##*/}"
+            url=$(jq -er --arg n "$name" '.assets[] | select(.name==$n) | .browser_download_url' release.json)
+            test "$url" = "https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/$name"
+            curl --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors --fail --location --silent --show-error -o "downloaded/$name" "$url"
+          done
+          cmp upload/SHA256SUMS-1.0.7-beta.13.txt downloaded/SHA256SUMS-1.0.7-beta.13.txt
+          (cd downloaded && sha256sum -c SHA256SUMS-1.0.7-beta.13.txt)
+          jq -e '(.draft==false) and .prerelease and (.assets | length==6)' release.json
+          for path in upload/*; do
+            digest="sha256:$(sha256sum "$path" | cut -d' ' -f1)"
+            jq -ce --arg n "${path##*/}" --arg d "$digest" '.assets[] | select(.name==$n and .state=="uploaded" and (.digest==null or .digest==$d)) | {name,size,digest:$d,url:.browser_download_url}' release.json
+          done
+          jq -r .html_url release.json
