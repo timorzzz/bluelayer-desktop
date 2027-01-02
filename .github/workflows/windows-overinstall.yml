@@ -1,0 +1,36 @@
+name: Windows beta.9–11 to beta.12 in-place upgrade
+on:
+  push:
+    branches: [development/windows-overinstall-check]
+permissions:
+  contents: read
+jobs:
+  overinstall:
+    if: github.repository == 'timorzzz/bluelayer-desktop'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        beta: [10, 9]
+        variant: [x64, x64_fixed_webview2]
+        scenario: [enabled, never]
+        include:
+          - { beta: 11, variant: x64, scenario: enabled }
+          - { beta: 11, variant: x64, scenario: removed }
+          - { beta: 11, variant: x64, scenario: never }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/tests
+            docs
+      - name: Verify released installers and test the in-place upgrade
+        shell: pwsh
+        env:
+          BLUELAYER_TUN_TEST_RUNNER: ${{ runner.environment }}
+          BETA: ${{ matrix.beta }}
+          VARIANT: ${{ matrix.variant }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: ./scripts/tests/windows-overinstall.ps1 -Beta $env:BETA -Variant $env:VARIANT -Scenario $env:SCENARIO
